@@ -4,7 +4,7 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import { api } from "./client";
 import type {
   Concept, Courier, CourierAssignment, CourierHistoryItem, DayStatus, Guide, GuideStatus, GuideSummary, Incident, Manifest,
-  ManifestSummary, Page, PermissionInfo, PreparationSummary, Recipient, Ref, ReportSummary, RoleInfo, RouteOverview, Sender, ServiceOption, Shift,
+  ManifestSummary, Page, PermissionInfo, PostalCode, PreparationSummary, Recipient, Ref, ReportSummary, RoleInfo, RouteOverview, Sender, ServiceOption, Shift,
   ShippingRoute, UserAccount,
 } from "./types";
 
@@ -45,10 +45,17 @@ export function useGuide(id: number | null) {
 export function useRecipients(params: { senderId?: number; q?: string; page?: number; size?: number; active?: boolean }, enabled = true) {
   return useQuery({
     queryKey: [...qk.recipients, params],
-    queryFn: () => api.get<Page<Recipient>>("/recipients", params),
+    queryFn: ({ signal }) => api.get<Page<Recipient>>("/recipients", params, signal),
     placeholderData: keepPreviousData,
     enabled,
   });
+}
+
+export const postalCodeQuery = (zip: string) => ({
+  queryKey: ["postal-codes", zip] as const, queryFn: () => api.get<PostalCode>(`/postal-codes/${zip}`), staleTime: Infinity,
+});
+export function usePostalCode(zip: string) {
+  return useQuery({ ...postalCodeQuery(zip), enabled: /^\d{5}$/.test(zip) });
 }
 
 export function useSenders(params: { q?: string; active?: boolean; page?: number; size?: number } = {}) {

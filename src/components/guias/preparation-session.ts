@@ -5,6 +5,8 @@ import type { Address, Preparation, PreparationRow } from "@/lib/api/types";
 export interface RowDraft {
   included: boolean; recipientId: number | null; clientName: string; address: Address; orders: string; route: string; subRoute: string;
   destinationCode: string; items: { type: string; qty: string }[]; notes: string; allowDuplicateOrder: boolean;
+  /** Cliente del catálogo del que se registra una sucursal nueva (sólo sin recipientId). */
+  branchOfId?: number | null;
 }
 export interface SettingsDraft { notes: string; defaultDestination: string; serviceType: string; keepLpn: boolean; notesFromFile: boolean }
 export type SaveState = "saved" | "pending" | "saving" | "error";
@@ -21,7 +23,7 @@ export function draftOf(r: PreparationRow): RowDraft {
     included: r.included, recipientId: r.recipientId ?? null, clientName: r.clientName, address: r.address ?? {}, orders: r.orders ?? "",
     route: r.route ?? "", subRoute: r.subRoute ?? "", destinationCode: r.destinationCode ?? "",
     items: r.items.map((i) => ({ type: i.type, qty: i.quantity == null ? "" : String(i.quantity) })), notes: r.notes ?? "",
-    allowDuplicateOrder: r.allowDuplicateOrder,
+    allowDuplicateOrder: r.allowDuplicateOrder, branchOfId: r.branchOfId ?? null,
   };
 }
 
@@ -34,7 +36,7 @@ export function rowBody(d: RowDraft) {
     included: d.included, recipientId: d.recipientId ?? undefined, clientName: d.clientName, address: d.address, orders: d.orders || undefined,
     route: d.route || undefined, subRoute: d.subRoute || undefined, destinationCode: d.destinationCode || undefined,
     items: d.items.filter((i) => i.type.trim()).map((i) => ({ type: i.type.trim(), quantity: qtyNumber(i.qty) })),
-    notes: d.notes || undefined, allowDuplicateOrder: d.allowDuplicateOrder,
+    notes: d.notes || undefined, allowDuplicateOrder: d.allowDuplicateOrder, branchOfId: d.recipientId ? undefined : d.branchOfId ?? undefined,
   };
 }
 

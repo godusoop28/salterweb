@@ -18,6 +18,8 @@ export interface Ref { id: number; name: string }
 
 export interface Page<T> { content: T[]; page: number; size: number; totalElements: number; totalPages: number }
 
+export interface PostalCode { zip: string; found: boolean; city?: string; state?: string; neighborhoods: string[] }
+
 export interface Address {
   street?: string; neighborhood?: string; city?: string; state?: string; zip?: string; references?: string;
 }
@@ -64,7 +66,7 @@ export interface Recipient {
   /** Ubicación del local (opcional). Sólo es «verificada» si la confirmó personal autorizado. */
   latitude?: number; longitude?: number; locationVerified: boolean;
 }
-export interface DuplicateMatch { recipientId?: number; name: string; level: "EXACT" | "PROBABLE"; reason: string }
+export interface DuplicateMatch { recipientId?: number; name: string; level: "EXACT" | "PROBABLE"; reason: string; address?: string; sameName?: boolean; similarAddress?: boolean }
 
 // ─────────── Importación ───────────
 export interface ImportPreview {
@@ -172,6 +174,8 @@ export interface PreparationRow {
   origin?: { pieces: number; types: { name: string; quantity: number }[]; orders: string[]; addressText?: string; matchType?: string;
     suggestionIds: number[]; branch?: number; branchCount: number; warnings: string[]; fileNotes?: string };
   suggestions: Recipient[]; issues: string[]; warnings: string[]; guideId?: number; folio?: string;
+  /** Sin recipientId: cliente del catálogo del que se registra una sucursal nueva. */
+  branchOfId?: number;
 }
 export interface PreparationSibling { id: number; number: string; shippingRoute?: Ref; status: PreparationStatus; guides: number; pieces: number }
 export interface Preparation {

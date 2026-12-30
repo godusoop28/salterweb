@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { InlineError } from "@/components/app/common";
+import { PostalFields } from "@/components/shared/postal-fields";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Textarea } from "@/components/ui/form";
 import { Drawer, Modal } from "@/components/ui/overlay";
@@ -64,10 +65,7 @@ export function RecipientEditor({ recipient, senderId, onClose, onSaved, initial
         <Field label="Teléfono"><Input value={f.phone} onChange={set("phone")} inputMode="tel" /></Field>
         <Field label="Correo"><Input value={f.email} onChange={set("email")} type="email" /></Field>
         <Field label="Calle y número" className="sm:col-span-2"><Input value={f.street} onChange={set("street")} /></Field>
-        <Field label="Colonia"><Input value={f.neighborhood} onChange={set("neighborhood")} /></Field>
-        <Field label="Ciudad / municipio"><Input value={f.city} onChange={set("city")} /></Field>
-        <Field label="Estado"><Input value={f.state} onChange={set("state")} /></Field>
-        <Field label="C.P."><Input value={f.zip} onChange={set("zip")} maxLength={5} inputMode="numeric" /></Field>
+        <PostalFields value={f} onChange={(p) => setF((x) => ({ ...x, ...p }))} />
         <Field label="Ruta"><Input value={f.route} onChange={set("route")} placeholder="Ej. 74" /></Field>
         <Field label="Referencias" className="sm:col-span-2"><Input value={f.references} onChange={set("references")} /></Field>
         <Field label="Notas" className="sm:col-span-2"><Textarea rows={2} value={f.notes} onChange={set("notes")} /></Field>

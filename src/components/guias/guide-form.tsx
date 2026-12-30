@@ -719,64 +719,83 @@ function OneTimeRecipient({ rcpt, setRcpt, errors }: { rcpt: NewRcpt; setRcpt: (
   );
 }
 
-export function RecipientSearch({ senderId, onSelect, onAdd, canAdd, error, inputRef }: {
+/** Cliente del catálogo en una lista: número, nombre, subruta y, debajo, la dirección que distingue a cada sucursal. */
+export function RecipientLine({ r }: { r: Recipient }) {
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="block font-semibold text-ink">{r.clientCode && <span className="mr-1.5 font-mono text-[13px] font-normal text-muted">#{r.clientCode}</span>}{r.fullName}{r.subRoute && <span className="ml-2 whitespace-nowrap rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[12px] font-bold text-brand-700">{r.subRoute}</span>}</span>
+      <span className="block break-words text-[13px] text-muted">Entrega en: {joinAddress(r.address) || "sin dirección registrada"}</span>
+    </span>
+  );
+}
+
+const PAGE = 10;
+
+/**
+ * Busca en TODO el catálogo del remitente (en el servidor). Escribir o pulsar Enter nunca abre el alta: registrar un cliente
+ * nuevo es siempre una decisión aparte, con su propio botón.
+ */
+export function RecipientSearch({ senderId, onSelect, onAdd, canAdd, error, inputRef, extra }: {
   senderId?: number; onSelect: (r: Recipient) => void; onAdd: (text: string) => void; canAdd: boolean; error?: string;
   inputRef: React.RefObject<HTMLInputElement | null>;
+  /** Opciones adicionales para el texto ya buscado (ej. clientes del archivo que aún no están en el catálogo). */
+  extra?: (q: string) => React.ReactNode;
 }) {
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
-  const dq = useDebounced(q.trim());
-  const { data, isFetching } = useRecipients({ senderId, q: dq, size: 8 }, !!senderId && dq.length >= 2);
-  const results = useMemo(() => (dq.length >= 2 ? data?.content ?? [] : []), [data, dq]);
+  const [size, setSize] = useState(PAGE);
+  const text = q.trim();
+  const dq = useDebounced(text);
+  const searching = text.length >= 2 && dq.length >= 2;
+  const query = useRecipients({ senderId, q: dq, size }, !!senderId && dq.length >= 2);
+  // Hasta que llega la respuesta de lo que está escrito, lo que se ve es de la búsqueda anterior.
+  const settled = text === dq && !query.isFetching && !query.isPlaceholderData;
+  const results = useMemo(() => (searching ? query.data?.content ?? [] : []), [query.data, searching]);
+  const total = query.data?.totalElements ?? 0;
 
   return (
     <div>
-      <div className="flex items-start gap-2">
-        <Field label="Nombre del cliente" error={error} required className="flex-1" hint={error ? undefined : "Escribe las primeras letras o el número de cliente y elige de la lista"}>
-          <Input ref={inputRef} autoFocus value={q} icon={<Search className="size-4" />} placeholder="Ej. camacho, jorges, 11081…" autoComplete="off"
-            onChange={(e) => { setQ(e.target.value); setActive(0); }}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(a + 1, canAdd ? results.length : results.length - 1)); }
-              else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
-              else if (e.key === "Enter") {
-                // Enter sólo elige al cliente resaltado; nunca envía la guía.
-                e.preventDefault();
-                if (results[active]) onSelect(results[active]);
-                else if (q.trim() && canAdd) onAdd(q);
-              }
-            }}
-            role="combobox" aria-expanded={results.length > 0} aria-controls="rcpt-results" aria-autocomplete="list" />
-        </Field>
-        {canAdd && (
-          <Button variant="soft" className="mt-[26px] shrink-0" icon={<UserPlus className="size-4" />} onClick={() => onAdd(q)}>Agregar</Button>
-        )}
-      </div>
-      {dq.length >= 2 && (
-        <ul id="rcpt-results" role="listbox" className="mt-2 divide-y divide-line-soft overflow-hidden rounded-2xl border border-line">
-          {results.map((r, i) => (
-            <li key={r.id} role="option" aria-selected={i === active}>
-              <button type="button" onMouseEnter={() => setActive(i)} onClick={() => onSelect(r)}
-                className={cn("flex w-full items-start gap-3 px-4 py-3 text-left", i === active ? "bg-brand-50" : "hover:bg-canvas")}>
-                <UserRound className="mt-0.5 size-4 text-brand-500" aria-hidden />
-                <span className="min-w-0">
-                  <span className="block font-semibold text-ink">{r.clientCode && <span className="mr-1.5 font-mono text-[13px] font-normal text-muted">#{r.clientCode}</span>}{r.fullName}{r.subRoute && <span className="ml-2 rounded-md bg-brand-50 px-1.5 py-0.5 font-mono text-[12px] font-bold text-brand-700">{r.subRoute}</span>}</span>
-                  <span className="block truncate text-[13px] text-muted">{joinAddress(r.address) || "Sin dirección"}</span>
-                </span>
-              </button>
-            </li>
-          ))}
-          {!isFetching && results.length === 0 && (
-            <li className="px-4 py-3 text-sm text-muted">No se encontró «{q.trim()}».{!canAdd && " Pide al administrador que lo dé de alta."}</li>
+      <Field label="Nombre del cliente" error={error} required hint={error ? undefined : "Escribe parte del nombre o el número de cliente y elige de la lista"}>
+        <Input ref={inputRef} autoFocus value={q} icon={<Search className="size-4" />} placeholder="Ej. camacho, jorges, 11081…" autoComplete="off"
+          onChange={(e) => { setQ(e.target.value); setActive(0); setSize(PAGE); }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.max(0, Math.min(a + 1, results.length - 1))); }
+            else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
+            else if (e.key === "Enter") {
+              // Enter sólo elige al cliente resaltado; nunca envía la guía ni abre el alta.
+              e.preventDefault();
+              if (settled && results[active]) onSelect(results[active]);
+            }
+          }}
+          role="combobox" aria-expanded={results.length > 0} aria-controls="rcpt-results" aria-autocomplete="list" />
+      </Field>
+      {searching && (
+        <div className="mt-2 overflow-hidden rounded-2xl border border-line">
+          {results.length > 0 && (
+            <ul id="rcpt-results" role="listbox" aria-label="Clientes encontrados" className={cn("max-h-80 divide-y divide-line-soft overflow-y-auto", !settled && "opacity-60")}>
+              {results.map((r, i) => (
+                <li key={r.id} role="option" aria-selected={i === active}>
+                  <button type="button" onMouseEnter={() => setActive(i)} onClick={() => onSelect(r)}
+                    className={cn("flex w-full items-start gap-3 px-4 py-3 text-left", i === active ? "bg-brand-50" : "hover:bg-canvas")}>
+                    <UserRound className="mt-0.5 size-4 shrink-0 text-brand-500" aria-hidden />
+                    <RecipientLine r={r} />
+                  </button>
+                </li>
+              ))}
+            </ul>
           )}
-          {canAdd && (
-            <li role="option" aria-selected={active === results.length}>
-              <button type="button" onClick={() => onAdd(q)} onMouseEnter={() => setActive(results.length)}
-                className={cn("flex w-full items-center gap-2 px-4 py-3 text-left text-sm font-semibold text-brand-700", active === results.length ? "bg-brand-50" : "hover:bg-canvas")}>
-                <UserPlus className="size-4" /> Agregar «{q.trim()}» como cliente nuevo
-              </button>
-            </li>
-          )}
-        </ul>
+          <div className="border-t border-line-soft px-4 py-2 text-sm text-muted first:border-t-0" role="status">
+            {!settled && !query.isError ? "Buscando en el catálogo…"
+              : query.isError ? <span className="flex flex-wrap items-center gap-2 text-red-700">No se pudo buscar: {errorMessage(query.error)} <button type="button" className="font-semibold underline" onClick={() => void query.refetch()}>Reintentar</button></span>
+                : results.length === 0 ? <>No hay clientes con «{text}» en el catálogo.{!canAdd && " Pide al administrador que lo dé de alta."}</>
+                  : <span className="flex flex-wrap items-center justify-between gap-2">{results.length < total ? `Se muestran ${results.length} de ${total}` : `${total} ${total === 1 ? "coincidencia" : "coincidencias"}`}
+                    {results.length < total && size < 200 && <button type="button" className="font-semibold text-brand-700" onClick={() => setSize((n) => Math.min(n + 20, 200))}>Ver más</button>}</span>}
+          </div>
+        </div>
+      )}
+      {searching && settled && extra?.(text)}
+      {canAdd && (
+        <Button variant="soft" size="sm" className="mt-3" icon={<UserPlus className="size-4" />} onClick={() => onAdd(text)}>Registrar cliente o sucursal nueva</Button>
       )}
     </div>
   );

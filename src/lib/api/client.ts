@@ -38,7 +38,7 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   onUnauthorized = fn;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, init?: { query?: Query; raw?: boolean }): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, init?: { query?: Query; raw?: boolean; signal?: AbortSignal }): Promise<T> {
   // Para archivos (PDF/CSV/XLSX) no se pide JSON: los endpoints de PDF sólo producen application/pdf y responderían 406.
   const headers: Record<string, string> = { "X-Requested-With": "salter-web", Accept: init?.raw ? "*/*" : "application/json" };
   let payload: BodyInit | undefined;
@@ -49,8 +49,9 @@ async function request<T>(method: string, path: string, body?: unknown, init?: {
   }
   let res: Response;
   try {
-    res = await fetch(`/api${path}${buildQuery(init?.query)}`, { method, headers, body: payload, credentials: "same-origin", cache: "no-store" });
-  } catch {
+    res = await fetch(`/api${path}${buildQuery(init?.query)}`, { method, headers, body: payload, credentials: "same-origin", cache: "no-store", signal: init?.signal });
+  } catch (e) {
+    if (init?.signal?.aborted) throw e; // consulta descartada: ya se pidió otra más reciente
     throw new ApiError(0, "NETWORK", "No hay conexión con el servidor. Revisa tu internet e intenta de nuevo.");
   }
   if (res.status === 204) return undefined as T;
@@ -72,7 +73,7 @@ async function request<T>(method: string, path: string, body?: unknown, init?: {
 }
 
 export const api = {
-  get: <T>(path: string, query?: Query) => request<T>("GET", path, undefined, { query }),
+  get: <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, undefined, { query, signal }),
   post: <T>(path: string, body?: unknown, query?: Query) => request<T>("POST", path, body, { query }),
   put: <T>(path: string, body?: unknown, query?: Query) => request<T>("PUT", path, body, { query }),
   del: <T>(path: string, query?: Query) => request<T>("DELETE", path, undefined, { query }),

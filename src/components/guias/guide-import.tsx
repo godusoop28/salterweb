@@ -9,6 +9,7 @@ import {
   Route, Save, Trash2, TriangleAlert, Upload,
 } from "lucide-react";
 import { InlineError, QueryState } from "@/components/app/common";
+import { PostalFields } from "@/components/shared/postal-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
@@ -419,7 +420,7 @@ function GuideRow({ r, d, prep, editable, first, last, open, canRoute, onToggle,
               {options.map((o) => <option key={o.id} value={o.id}>{o.fullName} — {joinAddress(o.address) || "sin dirección"}{o.subRoute ? ` · ${o.subRoute}` : ""}</option>)}
             </Select>
           )}
-          {!d.recipientId && <p className="mt-1 text-[12px] text-accent-700">Se dará de alta en el catálogo</p>}
+          {!d.recipientId && <p className="mt-1 text-[12px] text-accent-700">{d.branchOfId ? "Sucursal nueva: se dará de alta en el catálogo" : "Se dará de alta en el catálogo"}</p>}
           <span className="mt-1 flex flex-wrap gap-3 text-[12px] font-semibold text-brand-700">
             <button type="button" className="inline-flex items-center gap-1" aria-expanded={open} onClick={onToggle}><ChevronDown className={cn("size-3.5 transition", open && "rotate-180")} /> Dirección y notas</button>
             {editable && manual && <button type="button" className="inline-flex items-center gap-1" onClick={onEdit}><Pencil className="size-3.5" /> Editar</button>}
@@ -465,10 +466,7 @@ function GuideRow({ r, d, prep, editable, first, last, open, canRoute, onToggle,
             <div className="grid gap-3 pt-2 sm:grid-cols-3">
               {inline && !d.recipientId ? <>
                 <Field label="Calle y número"><Input value={d.address.street ?? ""} maxLength={200} onChange={setA("street")} /></Field>
-                <Field label="Colonia"><Input value={d.address.neighborhood ?? ""} maxLength={120} onChange={setA("neighborhood")} /></Field>
-                <Field label="Ciudad / municipio"><Input value={d.address.city ?? ""} maxLength={120} onChange={setA("city")} /></Field>
-                <Field label="Estado"><Input value={d.address.state ?? ""} maxLength={120} onChange={setA("state")} /></Field>
-                <Field label="C.P."><Input value={d.address.zip ?? ""} maxLength={5} inputMode="numeric" onChange={(e) => onChange({ address: { ...d.address, zip: e.target.value.replace(/\D/g, "") } })} /></Field>
+                <PostalFields value={d.address} onChange={(p) => onChange({ address: { ...d.address, ...p } })} />
               </> : <p className="text-sm sm:col-span-3"><b>Entrega:</b> {joinAddress(address) || "Sin dirección"}{catalog && inline && <span className="block text-[12px] text-muted">Es la dirección del catálogo. Si este envío va a otro lugar, elige «Cliente o sucursal nueva» en el renglón.</span>}</p>}
               {inline ? <Field label="Notas" className="sm:col-span-3"><Textarea rows={2} className="min-h-16" maxLength={1000} value={d.notes} onChange={(e) => onChange({ notes: e.target.value })} /></Field>
                 : d.notes && <p className="text-sm sm:col-span-3"><b>Notas:</b> {d.notes}</p>}
