@@ -1,437 +1,588 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useMemo, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
-import { ChevronDown, CircleCheck, CircleX, FileSpreadsheet, FileText, LoaderCircle, Plus, Trash2, TriangleAlert, Upload } from "lucide-react";
-import { InlineError } from "@/components/app/common";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Fragment, useEffect, useState, useSyncExternalStore } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+  ArrowDown, ArrowUp, ChevronDown, CircleCheck, CircleX, CloudUpload, FileSpreadsheet, FileText, FolderOpen, LoaderCircle, Pencil, Plus, RefreshCw,
+  Route, Save, Trash2, TriangleAlert, Upload,
+} from "lucide-react";
+import { InlineError, QueryState } from "@/components/app/common";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
-import { Modal } from "@/components/ui/overlay";
+import { ConfirmDialog, Modal } from "@/components/ui/overlay";
 import { Card } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { api, errorMessage, saveBlob } from "@/lib/api/client";
-import { useInvalidateOperation, useSenders, useShippingRoutes } from "@/lib/api/hooks";
-import type { Address, Recipient } from "@/lib/api/types";
-import { printedFolio } from "@/lib/format";
+import { ApiError, api, errorMessage, saveBlob } from "@/lib/api/client";
+import { qk, useGuideServices, useInvalidateOperation, useSenders, useShippingRoutes } from "@/lib/api/hooks";
+import type { Address, Count, Preparation, PreparationImport, PreparationRow, Recipient } from "@/lib/api/types";
+import { fmtDateTime, joinAddress, printedFolio } from "@/lib/format";
 import { useSession } from "@/lib/session";
-import { cn, routeForClient } from "@/lib/utils";
-
-interface PackageLine { lpn?: string; type: string; order?: string }
-interface ImportGroup {
-  requestId: string; clientName: string; orders: string[]; addressText: string; address: Address; packages: number;
-  types: { name: string; quantity: number }[]; lpns: string[]; route?: string; notes?: string;
-  matchType?: "EXACT" | "WORDS" | "PROBABLE"; recipient?: Recipient; suggestions?: Recipient[]; existingGuideId?: number; existingFolio?: string;
-  duplicateOrders?: string[]; packageLines: PackageLine[];
-  /** Cliente nuevo: subruta que tienen todos los clientes del catálogo del mismo municipio y ruta. */
-  suggestedSubRoute?: string;
-}
-interface ImportPreview {
-  fileName: string; senderId: number; senderName: string; load?: string; route?: string; declaredPackages?: number;
-  totalPackages: number; defaultDestination?: string; groups: ImportGroup[]; fileKey: string; defaultShippingRouteId?: number;
-}
-/** Renglón editable: lo que el usuario revisó y corrigió antes de generar. */
-interface EditRow {
-  include: boolean; recipientId: number | "new"; clientName: string; orders: string; address: Address; route: string;
-  subRoute: string; destination: string; items: { type: string; qty: string }[]; notes: string; allowDuplicate: boolean;
-}
-interface CommitRow { requestId: string; clientName: string; outcome: "CREATED" | "SKIPPED_EXISTING" | "SKIPPED_DUPLICATE" | "EXCLUDED" | "REJECTED"; message?: string; guideId?: number; folio?: string; pieces: number; warning?: string }
-interface CommitResult { batchId: number; created: number; skipped: number; excluded: number; rejected: number; declaredPackages?: number; committedPieces: number; excludedPieces: number; rows: CommitRow[] }
+import { cn } from "@/lib/utils";
+import { PACK_TYPES } from "./guide-form";
+import { ManualGuideDialog } from "./manual-guide-dialog";
+import { PREPARATION_STATUS, PreparationList } from "./preparation-list";
+import { PreparationSession, type RowDraft, type SessionState, draftOf, rowBody, settingsOf } from "./preparation-session";
 
 const plaza = (v: string) => v.replace(/[^a-zA-Z]/g, "").slice(0, 5).toUpperCase();
-const qty = (s: string) => (/^\d+$/.test(s) ? Number(s) : 0);
-/** "CVA-01" → "CVA" (misma regla que la API). */
-const plazaOfSubRoute = (sub?: string) => sub?.match(/^[A-Za-z]{2,5}/)?.[0].toUpperCase() ?? "";
-const OUTCOME: Record<CommitRow["outcome"], { label: string; tone: "green" | "orange" | "red" | "slate" }> = {
-  CREATED: { label: "Creada", tone: "green" }, SKIPPED_EXISTING: { label: "Ya existía", tone: "orange" },
-  SKIPPED_DUPLICATE: { label: "Duplicada (omitida)", tone: "orange" }, EXCLUDED: { label: "No seleccionada", tone: "slate" },
-  REJECTED: { label: "Rechazada", tone: "red" },
-};
+const piecesOf = (d: RowDraft) => d.items.reduce((s, i) => s + (/^\d+$/.test(i.qty) ? Number(i.qty) : 0), 0);
+const orderCount = (orders: string) => orders.split(/[^A-Za-z0-9-]+/).filter((o) => o.length >= 3).length;
 
 /**
- * Guías desde el reporte de carga (Excel): subir → detectar estructura → previsualizar → corregir por renglón →
- * validar duplicados y cantidades → resumen → confirmar → guías reales. La previsualización NO guarda nada.
+ * Guías desde el reporte de carga (Excel). Al subir el archivo se guarda en el servidor un manifiesto en preparación por ruta;
+ * cada cambio se guarda solo. Las guías se generan únicamente al revisar y confirmar.
  */
 export function GuideImport() {
   const { me, can } = useSession();
+  const router = useRouter();
+  const params = useSearchParams();
   const toast = useToast();
   const invalidate = useInvalidateOperation();
+  const raw = Number(params.get("preparacion"));
+  const id = Number.isInteger(raw) && raw > 0 ? raw : null;
   const pickSender = can("SENDERS_VIEW") && !me?.sender;
   const senders = useSenders({ active: true });
-  const routes = useShippingRoutes(true);
   const [senderId, setSenderId] = useState<number | undefined>(undefined);
   const effectiveSender = me?.sender?.id ?? senderId ?? senders.data?.content[0]?.id;
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [rows, setRows] = useState<Record<string, EditRow>>({});
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [defaultDest, setDefaultDest] = useState("");
-  const [keepLpn, setKeepLpn] = useState(true);
-  const [notesFromFile, setNotesFromFile] = useState(true);
-  const [routeOverride, setRouteOverride] = useState<{ id: number; reason: string } | null>(null);
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const [result, setResult] = useState<CommitResult | null>(null);
-  const [summaryBusy, setSummaryBusy] = useState<"PDF" | "XLSX" | null>(null);
-  const confirm = can("GUIDES_CONFIRM");
-  const canReroute = can("ROUTES_REASSIGN");
+  const [messages, setMessages] = useState<string[]>([]);
+  const open = (next: number) => router.push(`/guias/importar?preparacion=${next}`);
 
   const upload = useMutation({
     mutationFn: (file: File) => {
       const fd = new FormData();
       fd.append("file", file);
-      return api.post<ImportPreview>("/guides/import/preview", fd, pickSender && effectiveSender ? { senderId: effectiveSender } : undefined);
+      return api.post<PreparationImport>("/preparations/import", fd, pickSender && effectiveSender ? { senderId: effectiveSender } : undefined);
     },
-    onSuccess: (p) => {
-      setPreview(p);
-      setResult(null);
-      setRouteOverride(null);
-      setDefaultDest(p.defaultDestination ?? "");
-      setRows(Object.fromEntries(p.groups.map((g) => [g.requestId, {
-        include: !g.existingFolio,
-        recipientId: g.recipient?.id ?? "new",
-        clientName: g.clientName,
-        orders: g.orders.join(", "),
-        address: g.address ?? {},
-        route: g.route ?? "",
-        subRoute: g.recipient?.subRoute ?? g.suggestedSubRoute ?? "",
-        destination: g.recipient?.destinationCode ?? plazaOfSubRoute(g.suggestedSubRoute),
-        items: g.types.map((t) => ({ type: t.name, qty: String(t.quantity) })),
-        notes: g.notes ?? "",
-        allowDuplicate: false,
-      } satisfies EditRow])));
-    },
-  });
-
-  const groups = preview?.groups ?? [];
-  const set = (id: string, patch: Partial<EditRow>) => setRows((r) => ({ ...r, [id]: { ...r[id], ...patch } }));
-  const piecesOf = (r?: EditRow) => (r ? r.items.reduce((s, i) => s + qty(i.qty), 0) : 0);
-  const destOf = (g: ImportGroup) => rows[g.requestId]?.destination || defaultDest;
-  // Validación por renglón (antes de enviar): cliente, cantidades enteras, destino y pedidos duplicados.
-  const problems = (g: ImportGroup): string[] => {
-    const r = rows[g.requestId];
-    if (!r?.include) return [];
-    const p: string[] = [];
-    if (!r.clientName.trim()) p.push("Falta el nombre del cliente");
-    if (r.items.length === 0 || r.items.some((i) => !i.type.trim() || qty(i.qty) < 1)) p.push("Cada tipo de bulto necesita cantidad (mínimo 1)");
-    if (!destOf(g) && confirm) p.push("Falta la plaza destino");
-    if (g.duplicateOrders?.length && !r.allowDuplicate) p.push(`Pedido ${g.duplicateOrders.join(", ")} ya está en ${printedFolio(g.existingFolio)}`);
-    return p;
-  };
-  const selected = groups.filter((g) => rows[g.requestId]?.include);
-  const withProblems = selected.filter((g) => problems(g).length > 0);
-  const selectedPieces = selected.reduce((s, g) => s + piecesOf(rows[g.requestId]), 0);
-  const excludedPieces = groups.filter((g) => !rows[g.requestId]?.include).reduce((s, g) => s + piecesOf(rows[g.requestId]), 0);
-  const filePieces = groups.reduce((s, g) => s + piecesOf(rows[g.requestId]), 0);
-  const declared = preview?.declaredPackages;
-  const defaultRouteId = preview?.defaultShippingRouteId;
-  // Sin predeterminada, cada guía toma la ruta de embarque de la RUTA del cliente (la del archivo, ej. 74).
-  const fileRoute = !defaultRouteId ? routeForClient(routes.data, preview?.route) : undefined;
-  const routeId = routeOverride?.id ?? defaultRouteId ?? fileRoute?.id;
-  const routeChanged = !!routeOverride && !!defaultRouteId && routeOverride.id !== defaultRouteId;
-  const routeLabel = routes.data?.find((r) => r.id === routeId);
-  const totalOrders = useMemo(() => selected.reduce((s, g) => s + rows[g.requestId].orders.split(/[^A-Za-z0-9-]+/).filter((o) => o.length >= 3).length, 0), [selected, rows]);
-
-  const commit = useMutation({
-    mutationFn: () => api.post<CommitResult>("/guides/import/commit", {
-      senderId: preview!.senderId, fileKey: preview!.fileKey, fileName: preview!.fileName, load: preview!.load,
-      declaredPackages: preview!.declaredPackages, confirm,
-      groups: groups.map((g) => {
-        const r = rows[g.requestId];
-        return {
-          requestId: g.requestId, include: r.include, recipientId: r.recipientId === "new" ? undefined : r.recipientId,
-          clientName: r.clientName.trim(), address: r.address, orders: r.orders.trim().slice(0, 80) || undefined, route: r.route || undefined,
-          subRoute: r.subRoute || undefined, destinationCode: destOf(g) || undefined,
-          shippingRouteId: routeOverride?.id, routeChangeReason: routeChanged ? routeOverride?.reason : undefined,
-          items: r.items.filter((i) => i.type.trim() && qty(i.qty) > 0).map((i) => ({ type: i.type.trim(), quantity: qty(i.qty) })),
-          packages: keepLpn ? g.packageLines : [], notes: notesFromFile ? r.notes || undefined : undefined, allowDuplicateOrder: r.allowDuplicate,
-        };
-      }),
-    }),
-    onSuccess: async (res) => {
-      setResult(res);
-      setReviewOpen(false);
+    onSuccess: async (r) => {
+      setMessages(r.messages);
       await invalidate();
-      if (res.rejected === 0) toast.success(`${res.created} guías generadas`, res.skipped ? `${res.skipped} ya existían y no se duplicaron.` : confirm ? "Con folio y en su manifiesto." : "Quedaron como borrador.");
-      else toast.error(`${res.created} creadas · ${res.rejected} rechazadas`, "Revisa el detalle por renglón.");
+      toast.success(`${r.current.number} ${r.resumed ? "ya estaba guardado" : "guardado"}`, r.resumed ? "Continúas donde se quedó." : "Puedes salir y seguir después: nada se pierde.");
+      open(r.current.id);
     },
   });
 
-  /** Resumen (PDF o Excel) de las guías estimadas, con lo capturado en la tabla, ANTES de confirmarlas. No guarda nada. */
+  return (
+    <div className="space-y-5">
+      <Card className="p-5 sm:p-6">
+        {pickSender && (
+          <Field label="Remitente del archivo" className="mb-3 max-w-md">
+            <Select value={effectiveSender ?? ""} onChange={(e) => setSenderId(Number(e.target.value))}>
+              {senders.data?.content.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </Select>
+          </Field>
+        )}
+        <label className={cn("flex cursor-pointer flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-line text-center transition focus-within:border-brand-400 hover:border-brand-400 hover:bg-brand-50/40",
+          id ? "p-4" : "p-8", upload.isPending && "pointer-events-none opacity-60")}>
+          {upload.isPending ? <LoaderCircle className="size-8 animate-spin text-brand-600" /> : <Upload className={cn("text-brand-600", id ? "size-5" : "size-8")} />}
+          <span className="font-bold text-ink">{upload.isPending ? "Leyendo y guardando…" : id ? "Subir otro archivo" : "Selecciona el reporte de carga (Excel)"}</span>
+          {!id && <span className="text-sm text-muted">Se propone una guía por cliente y sucursal, y el manifiesto queda guardado automáticamente. Firmas, totales y encabezados repetidos no se cuentan como guías.</span>}
+          <input type="file" className="sr-only" accept=".xlsx,.xls" disabled={upload.isPending || (pickSender && !effectiveSender)}
+            onChange={(e) => { const f = e.target.files?.[0]; if (f) upload.mutate(f); e.target.value = ""; }} />
+        </label>
+        {upload.error && <div className="mt-3"><InlineError message={errorMessage(upload.error)} /></div>}
+        {id && messages.length > 0 && <ul className="mt-3 space-y-1 text-sm text-accent-700">{messages.map((m) => <li key={m} className="flex gap-1.5"><TriangleAlert className="mt-0.5 size-4 shrink-0" />{m}</li>)}</ul>}
+      </Card>
+      {id ? <PreparationLoader key={id} id={id} onOpen={(n) => { setMessages([]); open(n); }} /> : (
+        <Card className="p-5 sm:p-6">
+          <h2 className="mb-1 text-base font-bold text-ink">Guardar / cargar manifiesto</h2>
+          <p className="mb-4 text-sm text-muted">Manifiestos guardados. Continúa donde te quedaste, desde cualquier equipo.</p>
+          <PreparationList onOpen={open} />
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function PreparationLoader({ id, onOpen }: { id: number; onOpen: (id: number) => void }) {
+  // gcTime 0: al volver se lee siempre lo que está en el servidor, no una copia del navegador.
+  const q = useQuery({ queryKey: [...qk.preparations, "detail", id], queryFn: () => api.get<Preparation>(`/preparations/${id}`),
+    gcTime: 0, staleTime: Infinity, refetchOnWindowFocus: false, refetchOnReconnect: false });
+  return (
+    <QueryState loading={q.isLoading} error={q.error} onRetry={() => q.refetch()}>
+      {q.data && <PreparationEditor initial={q.data} onOpen={onOpen} />}
+    </QueryState>
+  );
+}
+
+type Dialog = { kind: "add" } | { kind: "edit"; row: PreparationRow } | { kind: "remove"; row: PreparationRow } | { kind: "route"; row?: PreparationRow }
+  | { kind: "load" } | { kind: "review" } | { kind: "cancel" } | { kind: "discard" };
+
+function PreparationEditor({ initial, onOpen }: { initial: Preparation; onOpen: (id: number) => void }) {
+  const { can } = useSession();
+  const toast = useToast();
+  const invalidate = useInvalidateOperation();
+  const services = useGuideServices();
+  const [session] = useState(() => new PreparationSession(initial));
+  const s = useSyncExternalStore(session.subscribe, session.getState, session.getState);
+  const { prep } = s;
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [summaryBusy, setSummaryBusy] = useState<"PDF" | "XLSX" | null>(null);
+  const close = () => setDialog(null);
+  const editable = prep.canEdit;
+  const canRoute = editable && (!prep.shippingRoute || can("ROUTES_REASSIGN"));
+
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (session.unsaved) { void session.flush().catch(() => undefined); e.preventDefault(); } };
+    const visible = () => { if (document.visibilityState === "visible") session.refresh(); else if (session.dirty) void session.flush().catch(() => undefined); };
+    const online = () => { if (session.dirty) void session.flush().catch(() => undefined); };
+    window.addEventListener("beforeunload", warn);
+    window.addEventListener("online", online);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      window.removeEventListener("online", online);
+      document.removeEventListener("visibilitychange", visible);
+      // Al cambiar de pantalla se termina de guardar lo que faltaba.
+      if (session.dirty) void session.flush().catch(() => undefined);
+    };
+  }, [session]);
+
+  const draft = (r: PreparationRow) => s.rows[r.id] ?? draftOf(r);
+  const settings = s.settings ?? settingsOf(prep);
+  const included = prep.rows.filter((r) => draft(r).included);
+  const withIssues = included.filter((r) => r.issues.length > 0);
+  const run = async (call: (id: number, version: number) => Promise<Preparation>, retry = false) => {
+    try {
+      return await session.action(call, retry);
+    } catch (e) {
+      toast.error("No se guardó el cambio", errorMessage(e));
+      return null;
+    }
+  };
+  const move = (r: PreparationRow, by: -1 | 1) => {
+    const ids = prep.rows.map((x) => x.id);
+    const i = ids.indexOf(r.id);
+    [ids[i], ids[i + by]] = [ids[i + by], ids[i]];
+    void run((id, version) => api.put<Preparation>(`/preparations/${id}/order`, { version, rowIds: ids }));
+  };
+
+  /** Resumen (PDF o Excel) de lo que está guardado, antes o después de generar las guías. */
   async function downloadSummary(format: "PDF" | "XLSX") {
-    if (!preview) return;
     setSummaryBusy(format);
     try {
+      if (editable) await session.flush();
+      const p = session.getState().prep;
+      const rows = p.rows.filter((r) => r.included);
       const blob = await api.blobPost("/guides/import/summary", {
-        senderId: preview.senderId, fileName: preview.fileName, load: preview.load, declaredPackages: preview.declaredPackages,
-        shippingRoute: routeLabel ? `${routeLabel.code} · ${routeLabel.name}` : undefined, excludedPieces,
-        rows: selected.map((g) => {
-          const r = rows[g.requestId];
-          const rec = r.recipientId === "new" ? undefined : [g.recipient, ...(g.suggestions ?? [])].find((x) => x?.id === r.recipientId);
+        senderId: p.sender.id, fileName: p.fileName, load: p.load, declaredPackages: p.declaredPackages, shippingRoute: p.shippingRoute?.name,
+        excludedPieces: p.rows.filter((r) => !r.included).reduce((n, r) => n + piecesOf(draftOf(r)), 0),
+        rows: rows.map((r) => {
+          const a = r.recipient?.address ?? r.address;
           return {
-            clientCode: rec?.clientCode, route: r.route || undefined, clientName: r.clientName.trim(), orders: r.orders.trim().slice(0, 200), city: r.address.city, state: r.address.state,
-            destinationCode: destOf(g) || undefined, subRoute: r.subRoute || undefined, newClient: r.recipientId === "new",
-            items: r.items.filter((i) => i.type.trim() && qty(i.qty) > 0).map((i) => ({ type: i.type.trim(), quantity: qty(i.qty) })),
+            clientCode: r.recipient?.clientCode, route: r.route, clientName: r.clientName, orders: r.orders, city: a?.city, state: a?.state,
+            destinationCode: r.destinationCode ?? p.defaultDestination, subRoute: r.subRoute, newClient: !r.recipientId,
+            items: r.items.filter((i) => i.quantity).map((i) => ({ type: i.type, quantity: i.quantity })),
           };
         }),
       }, { format });
-      const base = (preview.fileName.replace(/\.[^.]+$/, "") || "carga").replace(/[^\w-]+/g, "_");
-      saveBlob(blob, `resumen-${base}.${format === "PDF" ? "pdf" : "xlsx"}`);
+      saveBlob(blob, `resumen-${p.number}.${format === "PDF" ? "pdf" : "xlsx"}`);
     } catch (e) {
       toast.error("No se pudo generar el resumen", errorMessage(e));
     } finally {
       setSummaryBusy(null);
     }
   }
-  const summaryButtons = (
-    <>
-      <Button variant="outline" icon={<FileText className="size-4" />} loading={summaryBusy === "PDF"} disabled={!!summaryBusy || selected.length === 0}
-        onClick={() => void downloadSummary("PDF")}>Resumen PDF</Button>
-      <Button variant="outline" icon={<FileSpreadsheet className="size-4" />} loading={summaryBusy === "XLSX"} disabled={!!summaryBusy || selected.length === 0}
-        onClick={() => void downloadSummary("XLSX")}>Resumen Excel</Button>
-    </>
-  );
 
-  const resultFor = (id: string) => result?.rows.find((r) => r.requestId === id);
-  const locked = commit.isPending || !!result;
-
-  return (
-    <div className="space-y-5">
-      <Card className="p-5 sm:p-6">
-        {pickSender && (
-          <Field label="Remitente" className="mb-3 max-w-md">
-            <Select value={effectiveSender ?? ""} onChange={(e) => { setSenderId(Number(e.target.value)); setPreview(null); setResult(null); }}>
-              {senders.data?.content.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </Select>
-          </Field>
-        )}
-        <label className={cn("flex cursor-pointer flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-line p-8 text-center transition hover:border-brand-400 hover:bg-brand-50/40",
-          (upload.isPending || commit.isPending) && "pointer-events-none opacity-60")}>
-          {upload.isPending ? <LoaderCircle className="size-8 animate-spin text-brand-600" /> : <Upload className="size-8 text-brand-600" />}
-          <span className="font-bold text-ink">{upload.isPending ? "Leyendo archivo…" : preview ? "Subir otro archivo" : "Selecciona el reporte de carga (Excel)"}</span>
-          <span className="text-sm text-muted">Se detectan solas las columnas «Nombre de cliente», «Pedido», «Dirección», «LPN», «Tipo LPN», «Carga» y «Ruta». Se propone una guía por cliente.</span>
-          <input type="file" className="sr-only" accept=".xlsx,.xls" disabled={commit.isPending}
-            onChange={(e) => { const f = e.target.files?.[0]; if (f) upload.mutate(f); e.target.value = ""; }} />
-        </label>
-        <div className="mt-3"><InlineError message={upload.error ? errorMessage(upload.error) : null} /></div>
-      </Card>
-
-      {preview && (
-        <>
-          <Card className="space-y-4 p-5 sm:p-6">
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
-              <span className="flex items-center gap-2 font-bold text-ink"><FileSpreadsheet className="size-5 text-brand-600" />{preview.fileName}</span>
-              {preview.load && <span className="text-muted">Carga <b className="text-ink">{preview.load}</b></span>}
-              {preview.route && <span className="text-muted">Ruta del archivo <b className="text-ink">{preview.route}</b></span>}
-              <span className="text-muted"><b className="text-ink">{groups.length}</b> clientes · <b className="text-ink">{preview.totalPackages}</b> bultos (LPN)</span>
-              {declared != null && (declared === preview.totalPackages
-                ? <Badge tone="green" icon={CircleCheck}>Coincide con el total declarado ({declared})</Badge>
-                : <Badge tone="red" icon={CircleX}>El archivo declara {declared} bultos y se leyeron {preview.totalPackages}</Badge>)}
-              {groups.some((g) => g.existingFolio) && <Badge tone="orange">{groups.filter((g) => g.existingFolio).length} ya tienen guía o pedido duplicado</Badge>}
-            </div>
-            <div className="grid gap-4 sm:grid-cols-[200px_1fr]">
-              <Field label="Plaza destino por defecto" hint="Para clientes sin subruta">
-                <Input value={defaultDest} maxLength={5} placeholder="CVA" className="font-mono uppercase" disabled={locked} onChange={(e) => setDefaultDest(plaza(e.target.value))} />
-              </Field>
-              <div className="grid gap-2 text-sm sm:grid-cols-2">
-                <p className="font-semibold text-ink sm:col-span-2">Datos del archivo que se conservan</p>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={keepLpn} disabled={locked} onChange={(e) => setKeepLpn(e.target.checked)} /> Guardar los LPN de cada bulto (relación con pedido)</label>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={notesFromFile} disabled={locked} onChange={(e) => setNotesFromFile(e.target.checked)} /> Agregar carga y LPN en observaciones</label>
-                <p className="text-[13px] text-muted sm:col-span-2">Los clientes del catálogo conservan su dirección y subruta; los nuevos se dan de alta con la dirección del archivo (puedes corregirla en cada renglón).</p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-end gap-3 border-t border-line-soft pt-4 text-sm">
-              <div>
-                <p className="font-semibold text-ink">Ruta de embarque</p>
-                <p className="text-muted">{routeLabel ? `${routeLabel.code} · ${routeLabel.name}${routeChanged ? " (cambiada)" : routeOverride ? "" : defaultRouteId ? " (predeterminada)" : ` (ruta ${preview?.route} del archivo)`}` : "Sin ruta de embarque: se asignará después"}</p>
-              </div>
-              {canReroute && !locked && (
-                <>
-                  <Select className="h-9 w-auto" value={routeId ?? ""} onChange={(e) => { const id = Number(e.target.value); setRouteOverride(id && id !== defaultRouteId ? { id, reason: routeOverride?.reason ?? "" } : null); }}>
-                    <option value="" disabled>Ruta…</option>
-                    {routes.data?.map((r) => <option key={r.id} value={r.id}>{r.code} · {r.name}</option>)}
-                  </Select>
-                  {routeChanged && <Input className="h-9 max-w-sm" placeholder="Motivo del cambio de ruta (obligatorio)" value={routeOverride?.reason ?? ""} onChange={(e) => setRouteOverride((o) => (o ? { ...o, reason: e.target.value } : o))} />}
-                </>
-              )}
-            </div>
-          </Card>
-
-          <Card className="overflow-hidden p-0">
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[980px] text-sm">
-                <thead className="bg-canvas text-left text-[12px] font-bold uppercase tracking-wide text-muted">
-                  <tr>
-                    <th className="w-10 px-4 py-3">
-                      <input type="checkbox" aria-label="Seleccionar todas" disabled={locked}
-                        checked={groups.length > 0 && groups.filter((g) => !g.existingFolio).every((g) => rows[g.requestId]?.include)}
-                        onChange={(e) => setRows((rs) => Object.fromEntries(Object.entries(rs).map(([k, v]) => [k, { ...v, include: e.target.checked && !groups.find((g) => g.requestId === k)?.existingFolio }])))} />
-                    </th>
-                    <th className="px-3 py-3">Cliente</th>
-                    <th className="px-3 py-3">Pedido(s)</th>
-                    <th className="px-3 py-3">Bultos</th>
-                    <th className="px-3 py-3 text-right">Piezas</th>
-                    <th className="px-3 py-3">Subruta</th>
-                    <th className="px-3 py-3">Destino</th>
-                    <th className="px-4 py-3">Estado</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line-soft">
-                  {groups.map((g) => {
-                    const r = rows[g.requestId];
-                    if (!r) return null;
-                    const res = resultFor(g.requestId);
-                    const probs = problems(g);
-                    const options = [g.recipient, ...(g.suggestions ?? [])].filter((x): x is Recipient => !!x);
-                    const pcs = piecesOf(r);
-                    const open = expanded === g.requestId;
-                    return (
-                      <Fragment key={g.requestId}>
-                        <tr className={cn(!r.include && !res && "opacity-60", probs.length > 0 && "bg-red-50/50", res?.outcome === "REJECTED" && "bg-red-50")}>
-                          <td className="px-4 py-3 align-top">
-                            <input type="checkbox" aria-label={`Generar guía de ${r.clientName}`} checked={r.include} disabled={locked}
-                              onChange={(e) => set(g.requestId, { include: e.target.checked })} />
-                          </td>
-                          <td className="px-3 py-3 align-top">
-                            <Input className="h-8 min-w-48 text-[13px] font-semibold" value={r.clientName} disabled={locked} maxLength={120} aria-label="Cliente"
-                              onChange={(e) => set(g.requestId, { clientName: e.target.value })} />
-                            {options.length > 0 ? (
-                              <Select className="mt-1 h-8 text-[12px]" value={String(r.recipientId)} disabled={locked}
-                                onChange={(e) => {
-                                  const id = e.target.value === "new" ? "new" : Number(e.target.value);
-                                  const rec = options.find((o) => o.id === id);
-                                  set(g.requestId, id === "new" && g.suggestedSubRoute
-                                    ? { recipientId: id, subRoute: g.suggestedSubRoute, destination: plazaOfSubRoute(g.suggestedSubRoute) }
-                                    : { recipientId: id, subRoute: rec?.subRoute ?? r.subRoute, destination: rec?.destinationCode ?? r.destination });
-                                }}>
-                                <option value="new">Cliente nuevo (se da de alta)</option>
-                                {options.map((o) => <option key={o.id} value={o.id}>{g.recipient?.id === o.id && g.matchType === "EXACT" ? "En catálogo: " : g.recipient?.id === o.id && g.matchType === "PROBABLE" ? "Probable (mismo C.P.): " : "Es: "}{o.fullName}{o.subRoute ? ` · ${o.subRoute}` : ""}</option>)}
-                              </Select>
-                            ) : <p className="mt-1 text-[12px] text-accent-700">Cliente nuevo: se dará de alta</p>}
-                            {r.recipientId === "new" && g.suggestedSubRoute && r.subRoute === g.suggestedSubRoute && (
-                              <p className="mt-1 text-[12px] text-muted">Subruta {g.suggestedSubRoute} sugerida por municipio ({r.address.city})</p>
-                            )}
-                            <button type="button" className="mt-1 inline-flex items-center gap-1 text-[12px] font-semibold text-brand-700" onClick={() => setExpanded(open ? null : g.requestId)}>
-                              <ChevronDown className={cn("size-3.5 transition", open && "rotate-180")} /> Dirección, ruta y notas
-                            </button>
-                          </td>
-                          <td className="px-3 py-3 align-top"><Input className="h-8 w-36 font-mono text-[13px]" value={r.orders} disabled={locked} aria-label="Pedidos" onChange={(e) => set(g.requestId, { orders: e.target.value })} /></td>
-                          <td className="px-3 py-3 align-top">
-                            <div className="space-y-1">
-                              {r.items.map((it, idx) => (
-                                <div key={idx} className="flex items-center gap-1">
-                                  <Input className="h-8 w-14 text-center text-[13px] font-bold" inputMode="numeric" value={it.qty} disabled={locked} aria-label={`Cantidad de ${it.type}`}
-                                    onChange={(e) => set(g.requestId, { items: r.items.map((x, j) => (j === idx ? { ...x, qty: e.target.value.replace(/\D/g, "").slice(0, 4) } : x)) })} />
-                                  <Input className="h-8 w-28 text-[13px]" value={it.type} disabled={locked} aria-label="Tipo de bulto"
-                                    onChange={(e) => set(g.requestId, { items: r.items.map((x, j) => (j === idx ? { ...x, type: e.target.value } : x)) })} />
-                                  {!locked && <button type="button" aria-label="Quitar tipo" className="text-red-600" onClick={() => set(g.requestId, { items: r.items.filter((_, j) => j !== idx) })}><Trash2 className="size-3.5" /></button>}
-                                </div>
-                              ))}
-                              {!locked && <button type="button" className="inline-flex items-center gap-1 text-[12px] font-semibold text-brand-700" onClick={() => set(g.requestId, { items: [...r.items, { type: "Caja", qty: "" }] })}><Plus className="size-3.5" /> Tipo</button>}
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 text-right align-top">
-                            <span className="text-base font-bold text-ink">{pcs}</span>
-                            {pcs !== g.packages && <p className="text-[11px] font-semibold text-accent-700">Archivo: {g.packages}</p>}
-                          </td>
-                          <td className="px-3 py-3 align-top"><Input className="h-8 w-24 font-mono text-[13px] uppercase" value={r.subRoute} disabled={locked} maxLength={20} aria-label="Subruta" onChange={(e) => set(g.requestId, { subRoute: e.target.value.toUpperCase() })} /></td>
-                          <td className="px-3 py-3 align-top"><Input className="h-8 w-20 font-mono uppercase" value={r.destination || defaultDest} disabled={locked} maxLength={5} aria-label="Destino" onChange={(e) => set(g.requestId, { destination: plaza(e.target.value) })} /></td>
-                          <td className="px-4 py-3 align-top text-[13px]">
-                            {res ? (
-                              <div>
-                                <Badge tone={OUTCOME[res.outcome].tone} size="sm">{OUTCOME[res.outcome].label}</Badge>
-                                {res.guideId && <Link href={`/guias/${res.guideId}`} className="mt-1 block font-semibold text-brand-700">{res.folio ? printedFolio(res.folio) : "Ver borrador"}</Link>}
-                                {!res.guideId && res.folio && <span className="mt-1 block text-muted">{res.folio}</span>}
-                                {res.message && res.outcome !== "EXCLUDED" && <p className="mt-1 text-muted">{res.message}</p>}
-                                {res.warning && <p className="mt-1 text-accent-700">{res.warning}</p>}
-                              </div>
-                            ) : g.existingFolio ? (
-                              <div>
-                                <Badge tone="orange" size="sm">{g.duplicateOrders?.length ? "Pedido duplicado" : "Ya generada"}</Badge>
-                                <Link href={`/guias/${g.existingGuideId}`} className="mt-1 block font-semibold text-brand-600">{printedFolio(g.existingFolio)}</Link>
-                                {!!g.duplicateOrders?.length && r.include && (
-                                  <label className="mt-1 flex items-center gap-1"><input type="checkbox" checked={r.allowDuplicate} disabled={locked} onChange={(e) => set(g.requestId, { allowDuplicate: e.target.checked })} /> Es otro envío</label>
-                                )}
-                              </div>
-                            ) : probs.length > 0 ? (
-                              <ul className="space-y-0.5 text-red-700">{probs.map((p) => <li key={p} className="flex gap-1"><TriangleAlert className="mt-0.5 size-3.5 shrink-0" />{p}</li>)}</ul>
-                            ) : r.include ? <span className="text-emerald-700">Lista</span> : <span className="text-muted">No se generará</span>}
-                          </td>
-                        </tr>
-                        {open && (
-                          <tr className="bg-canvas/50">
-                            <td />
-                            <td colSpan={7} className="px-3 pb-4">
-                              <div className="grid gap-3 pt-2 sm:grid-cols-3">
-                                <Field label="Calle y número"><Input value={r.address.street ?? ""} disabled={locked} onChange={(e) => set(g.requestId, { address: { ...r.address, street: e.target.value } })} /></Field>
-                                <Field label="Colonia"><Input value={r.address.neighborhood ?? ""} disabled={locked} onChange={(e) => set(g.requestId, { address: { ...r.address, neighborhood: e.target.value } })} /></Field>
-                                <Field label="Ciudad / municipio"><Input value={r.address.city ?? ""} disabled={locked} onChange={(e) => set(g.requestId, { address: { ...r.address, city: e.target.value } })} /></Field>
-                                <Field label="Estado"><Input value={r.address.state ?? ""} disabled={locked} onChange={(e) => set(g.requestId, { address: { ...r.address, state: e.target.value } })} /></Field>
-                                <Field label="C.P."><Input value={r.address.zip ?? ""} maxLength={5} disabled={locked} onChange={(e) => set(g.requestId, { address: { ...r.address, zip: e.target.value.replace(/\D/g, "") } })} /></Field>
-                                <Field label="Ruta del cliente" hint="Ruta del listado del remitente (no es la ruta de embarque)"><Input value={r.route} maxLength={20} disabled={locked} onChange={(e) => set(g.requestId, { route: e.target.value })} /></Field>
-                                <Field label="Notas" className="sm:col-span-3"><Textarea rows={2} value={r.notes} disabled={locked} onChange={(e) => set(g.requestId, { notes: e.target.value })} /></Field>
-                                <p className="text-[12px] text-muted sm:col-span-3">Dirección original: {g.addressText || "—"} · LPN: {g.packageLines.map((l) => `${l.lpn ?? "—"} (${l.type}${l.order ? ` / ${l.order}` : ""})`).join(", ")}</p>
-                              </div>
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </Card>
-
-          <Card className="flex flex-wrap items-center justify-between gap-3 p-5">
-            <div className="text-sm">
-              {result ? (
-                <span className="font-semibold text-ink">Resultado: {result.created} creadas · {result.skipped} omitidas (ya existían o duplicadas) · {result.rejected} rechazadas · {result.excluded} no seleccionadas</span>
-              ) : (
-                <>
-                  <p className="font-semibold text-ink">{selected.length} guías · {totalOrders} pedidos · {selectedPieces} piezas seleccionadas{excludedPieces ? ` · ${excludedPieces} piezas excluidas` : ""}</p>
-                  <p className={cn("text-[13px]", declared != null && declared !== filePieces ? "font-semibold text-accent-700" : "text-muted")}>
-                    {declared != null ? `Total declarado en el archivo: ${declared} · capturado en la tabla: ${filePieces}${declared !== filePieces ? ` (diferencia ${declared - filePieces})` : ""}` : `Total capturado: ${filePieces} piezas`}
-                  </p>
-                  {withProblems.length > 0 && <p className="font-semibold text-red-700">{withProblems.length} renglón(es) con datos por corregir.</p>}
-                </>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {result && <ButtonLink href="/guias" variant="outline">Ver guías</ButtonLink>}
-              {result && <Button variant="outline" onClick={() => { setPreview(null); setResult(null); }}>Importar otro archivo</Button>}
-              {!result && summaryButtons}
-              {!result && (
-                <Button size="lg" icon={<CircleCheck className="size-5" />} disabled={selected.length === 0 || withProblems.length > 0 || (routeChanged && !routeOverride?.reason.trim())}
-                  onClick={() => setReviewOpen(true)}>
-                  Revisar y generar {selected.length} guía{selected.length === 1 ? "" : "s"}
-                </Button>
-              )}
-            </div>
-          </Card>
-
-          <Modal open={reviewOpen} onClose={() => !commit.isPending && setReviewOpen(false)} title="Confirmar importación" size="md"
-            description="Revisa el resumen. Cada guía se genera por separado: si una falla, las demás continúan. Volver a confirmar el mismo archivo no duplica."
-            footer={<>
-              <Button variant="outline" onClick={() => setReviewOpen(false)} disabled={commit.isPending} autoFocus>Volver</Button>
-              <Button loading={commit.isPending} disabled={commit.isPending} icon={<CircleCheck className="size-4" />} onClick={() => commit.mutate()}>
-                {confirm ? "Generar guías con folio" : "Generar borradores"}
-              </Button>
-            </>}>
-            <ul className="space-y-1.5 text-sm">
-              <li><b>{selected.length}</b> guías para <b>{selected.length}</b> clientes · <b>{totalOrders}</b> pedidos</li>
-              <li><b>{selectedPieces}</b> piezas{declared != null ? <> de <b>{declared}</b> declaradas en el archivo</> : null}{excludedPieces ? <> · {excludedPieces} excluidas</> : null}</li>
-              <li>Ruta de embarque: <b>{routeLabel ? routeLabel.name : "sin ruta (se asignará después)"}</b>{routeChanged ? ` · cambio: ${routeOverride?.reason}` : ""}</li>
-              <li>{keepLpn ? "Se guardan los LPN de cada bulto." : "No se guardan los LPN."}</li>
-              {groups.filter((g) => g.existingFolio && !rows[g.requestId]?.include).length > 0 && <li className="text-accent-700">{groups.filter((g) => g.existingFolio && !rows[g.requestId]?.include).length} clientes ya tienen guía y no se volverán a generar.</li>}
-            </ul>
-            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line-soft pt-3">
-              <span className="text-[13px] text-muted">Resumen de las guías estimadas (antes de confirmar):</span>
-              {summaryButtons}
-            </div>
-            <div className="mt-3"><InlineError message={commit.error ? errorMessage(commit.error) : null} /></div>
-          </Modal>
-        </>
+  const toolbar = (
+    <div className="flex flex-wrap gap-2">
+      {editable && <Button variant="secondary" icon={<Plus className="size-4" />} onClick={() => setDialog({ kind: "add" })}>Agregar guía</Button>}
+      <Button variant="outline" icon={<Save className="size-4" />} onClick={() => { if (editable) void session.flush().catch(() => undefined); setDialog({ kind: "load" }); }}>Guardar / Cargar manifiesto</Button>
+      <Button variant="outline" icon={<FileText className="size-4" />} loading={summaryBusy === "PDF"} disabled={!!summaryBusy || included.length === 0} onClick={() => void downloadSummary("PDF")}>Resumen PDF</Button>
+      <Button variant="outline" icon={<FileSpreadsheet className="size-4" />} loading={summaryBusy === "XLSX"} disabled={!!summaryBusy || included.length === 0} onClick={() => void downloadSummary("XLSX")}>Resumen Excel</Button>
+      {editable && (
+        <Button icon={<CircleCheck className="size-5" />} disabled={included.length === 0}
+          onClick={() => session.flush().then(() => setDialog({ kind: "review" })).catch((e) => toast.error("Falta guardar un cambio", errorMessage(e)))}>
+          Revisar y generar guías
+        </Button>
       )}
     </div>
+  );
+  const provisional = prep.status === "CONFIRMADA" && prep.rows.some((r) => r.guideId && !r.folio);
+
+  return (
+    <>
+      <Card className="space-y-4 p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[0.14em] text-accent-600">Manifiesto en preparación</p>
+            <h2 className="font-mono text-2xl font-bold text-ink">{prep.number}</h2>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <Badge tone={PREPARATION_STATUS[prep.status].tone}>{PREPARATION_STATUS[prep.status].label}</Badge>
+              {editable && <SaveBadge s={s} onRetry={() => void session.flush().catch(() => undefined)} />}
+            </div>
+          </div>
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
+            <Info label="Remitente">{prep.sender.name}</Info>
+            <Info label="Archivo">{prep.fileName ?? "—"}</Info>
+            {prep.load && <Info label="Carga">{prep.load}</Info>}
+            <Info label="Creó">{prep.createdBy?.name} · {fmtDateTime(prep.createdAt)}</Info>
+            <Info label="Último cambio">{prep.updatedBy?.name} · {fmtDateTime(prep.updatedAt)}</Info>
+          </dl>
+        </div>
+        {s.save === "error" && <InlineError message={`No se guardó tu último cambio: ${s.error}`} />}
+        {s.notice && (
+          <div role="status" className="flex items-start justify-between gap-3 rounded-xl border border-accent-100 bg-accent-50 px-3 py-2.5 text-sm text-accent-700">
+            <span>{s.notice}</span><button type="button" className="shrink-0 font-semibold" onClick={() => session.dismissNotice()}>Entendido</button>
+          </div>
+        )}
+        {prep.status === "CONFIRMADA" && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            <span>Generadas por <b>{prep.confirmedBy?.name}</b> el {fmtDateTime(prep.confirmedAt)}.{provisional ? " Siguen provisionales: el folio se asigna al confirmar las guías o al cerrar el manifiesto." : ""}</span>
+            <span className="flex flex-wrap gap-2">
+              {prep.manifest && <ButtonLink size="sm" href={`/manifiestos/${prep.manifest.id}`}>Ir al manifiesto {prep.manifest.name}</ButtonLink>}
+              <ButtonLink size="sm" variant="outline" href="/guias">Ver guías</ButtonLink>
+              {provisional && <Button size="sm" variant="ghost" className="text-red-600" onClick={() => setDialog({ kind: "discard" })}>Cancelar importación</Button>}
+            </span>
+          </div>
+        )}
+        {prep.status === "CANCELADA" && <p className="rounded-xl bg-canvas px-4 py-3 text-sm text-ink-soft">Cancelada: {prep.cancelReason}</p>}
+        {prep.siblings.length > 1 && (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-semibold text-ink">Este archivo tiene {prep.siblings.length} rutas:</span>
+            {prep.siblings.map((x) => (
+              <button key={x.id} type="button" disabled={x.id === prep.id} onClick={() => onOpen(x.id)}
+                className={cn("rounded-xl border px-3 py-1.5 text-left font-semibold", x.id === prep.id ? "border-brand-600 bg-brand-50 text-brand-700" : "border-line hover:border-brand-400")}>
+                {x.shippingRoute?.name ?? "Sin ruta"} <span className="font-normal text-muted">· {x.guides} guías{x.status !== "EN_PREPARACION" ? ` · ${PREPARATION_STATUS[x.status].label.toLowerCase()}` : ""}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-3 border-t border-line-soft pt-4 text-sm">
+          <Route className="size-5 text-brand-600" />
+          <div>
+            <p className="font-semibold text-ink">Ruta de embarque: {prep.shippingRoute?.name ?? <span className="text-red-700">falta seleccionarla</span>}</p>
+            {prep.shippingRoute && prep.shippingRoute.id === prep.defaultShippingRouteId && <p className="text-[13px] text-muted">Predeterminada del remitente</p>}
+            {prep.routeChangeReason && <p className="text-[13px] text-muted">Motivo del cambio: {prep.routeChangeReason}</p>}
+          </div>
+          {canRoute && <Button size="sm" variant="outline" onClick={() => setDialog({ kind: "route" })}>{prep.shippingRoute ? "Cambiar ruta" : "Elegir ruta"}</Button>}
+        </div>
+        {editable && (
+          <div className="grid gap-4 border-t border-line-soft pt-4 sm:grid-cols-2 lg:grid-cols-4">
+            <Field label="Plaza destino por defecto" hint="Para clientes sin plaza"><Input value={settings.defaultDestination} maxLength={5} placeholder="CVA" className="font-mono uppercase" onChange={(e) => session.editSettings({ defaultDestination: plaza(e.target.value) })} /></Field>
+            <Field label="Servicio"><Select value={settings.serviceType} onChange={(e) => session.editSettings({ serviceType: e.target.value })}>
+              <option value="">El predeterminado</option>{services.data?.map((x) => <option key={x.code} value={x.code}>{x.code.charAt(0) + x.code.slice(1).toLowerCase()}</option>)}
+            </Select></Field>
+            <div className="space-y-2 self-end pb-1 text-sm sm:col-span-2">
+              <label className="flex items-center gap-2"><input type="checkbox" checked={settings.keepLpn} onChange={(e) => session.editSettings({ keepLpn: e.target.checked })} /> Guardar los LPN de cada bulto</label>
+              <label className="flex items-center gap-2"><input type="checkbox" checked={settings.notesFromFile} onChange={(e) => session.editSettings({ notesFromFile: e.target.checked })} /> Agregar carga y LPN en las observaciones de cada guía</label>
+            </div>
+            <Field label="Observaciones del manifiesto" className="sm:col-span-2 lg:col-span-4"><Textarea rows={2} className="min-h-16" maxLength={1000} value={settings.notes} onChange={(e) => session.editSettings({ notes: e.target.value })} /></Field>
+          </div>
+        )}
+      </Card>
+
+      <TotalsCard prep={prep}>{toolbar}</TotalsCard>
+
+      <Card className="overflow-hidden p-0">
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[1180px] text-sm">
+            <thead className="bg-canvas text-left text-[12px] font-bold uppercase tracking-wide text-muted">
+              <tr><th className="w-20 px-4 py-3">Incluir</th><th className="px-3 py-3">Cliente y sucursal</th><th className="px-3 py-3">Pedido(s)</th><th className="px-3 py-3">Bultos</th>
+                <th className="px-3 py-3 text-right">Piezas</th><th className="px-3 py-3">Ruta / subruta</th><th className="px-3 py-3">Destino</th><th className="px-4 py-3">Estado</th></tr>
+            </thead>
+            <tbody className="divide-y divide-line-soft">
+              {prep.rows.map((r, i) => (
+                <GuideRow key={r.id} r={r} d={draft(r)} prep={prep} editable={editable} first={i === 0} last={i === prep.rows.length - 1} open={expanded === r.id}
+                  canRoute={canRoute} onToggle={() => setExpanded(expanded === r.id ? null : r.id)} onChange={(p) => session.editRow(r.id, p)} onRelease={() => session.releaseRow(r.id)}
+                  onMove={(by) => move(r, by)} onEdit={() => setDialog({ kind: "edit", row: r })} onRemove={() => setDialog({ kind: "remove", row: r })} onRoute={() => setDialog({ kind: "route", row: r })} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {prep.ignoredRows.length > 0 && (
+        <Card className="p-5 text-sm">
+          <details>
+            <summary className="cursor-pointer font-semibold text-brand-700">{prep.ignoredRows.length} renglón(es) del archivo que no son guías</summary>
+            <ul className="mt-2 space-y-1 text-ink-soft">{prep.ignoredRows.map((x, i) => <li key={i}>Renglón {x.row}: «{x.text}» — {x.reason}</li>)}</ul>
+          </details>
+        </Card>
+      )}
+      <Card className="flex flex-wrap items-center justify-between gap-3 p-5">
+        <p className="text-sm">{withIssues.length > 0 ? <span className="font-semibold text-red-700">{withIssues.length} guía(s) con datos por corregir.</span> : <span className="text-muted">{included.length} guías seleccionadas.</span>}</p>
+        {toolbar}
+      </Card>
+      {editable && <Button variant="ghost" className="text-red-600" icon={<CircleX className="size-4" />} onClick={() => setDialog({ kind: "cancel" })}>Cancelar esta preparación</Button>}
+      <datalist id="tipos-bulto">{PACK_TYPES.map((t) => <option key={t} value={t} />)}</datalist>
+
+      {(dialog?.kind === "add" || dialog?.kind === "edit") && (
+        <ManualGuideDialog prep={prep} row={dialog.kind === "edit" ? dialog.row : undefined} onClose={close}
+          onSave={(d, requestId) => dialog.kind === "edit"
+            ? session.action((id, version) => api.put<Preparation>(`/preparations/${id}/rows/${dialog.row.id}`, { version, ...rowBody(d) }))
+            : session.action((id, version) => api.post<Preparation>(`/preparations/${id}/rows`, { version, requestId, ...rowBody(d) }), true)} />
+      )}
+      <ConfirmDialog open={dialog?.kind === "remove"} onClose={close} title="¿Quitar esta guía?" confirmLabel="Quitar"
+        description={dialog?.kind === "remove" ? `${dialog.row.clientName} se quita de ${prep.number}. Aún no tenía folio.` : ""}
+        onConfirm={() => { if (dialog?.kind === "remove") { const rowId = dialog.row.id; void run((id, version) => api.del<Preparation>(`/preparations/${id}/rows/${rowId}`, { version })); } }} />
+      {dialog?.kind === "route" && <RouteDialog prep={prep} row={dialog.row} session={session} onClose={close} onMoved={(p) => { void invalidate(); if (p.id !== prep.id) onOpen(p.id); }} />}
+      {dialog?.kind === "review" && <ReviewDialog prep={prep} session={session} onClose={close} onDone={() => { void invalidate(); close(); }} />}
+      {dialog?.kind === "cancel" && <CancelDialog prep={prep} session={session} onClose={close} />}
+      {dialog?.kind === "discard" && <DiscardDialog prep={prep} onClose={close} onDone={() => { void invalidate(); close(); session.refresh(); }} />}
+      <Modal open={dialog?.kind === "load"} onClose={close} size="xl" icon={<FolderOpen className="size-5" />} title="Guardar / cargar manifiesto"
+        description="Todo se guarda solo en el servidor. Abre otro manifiesto para continuar exactamente donde se quedó.">
+        {editable && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line p-4">
+            <div className="text-sm"><p className="font-mono text-lg font-bold text-ink">{prep.number}</p><p className="text-muted">{prep.totals.total.guides} guías · {prep.totals.total.pieces} piezas · último cambio {fmtDateTime(prep.updatedAt)}</p></div>
+            <div className="flex items-center gap-3"><SaveBadge s={s} /><Button icon={<Save className="size-4" />} loading={s.save === "saving"}
+              onClick={() => session.flush().then(() => toast.success(`${prep.number} guardado`)).catch((e) => toast.error("No se pudo guardar", errorMessage(e)))}>Guardar ahora</Button></div>
+          </div>
+        )}
+        <PreparationList currentId={prep.id} onOpen={(n) => session.flush().catch(() => undefined).then(() => { close(); onOpen(n); })} />
+      </Modal>
+    </>
+  );
+}
+
+function Info({ label, children }: { label: string; children: React.ReactNode }) {
+  return <div><dt className="text-[11px] font-bold uppercase tracking-wider text-subtle">{label}</dt><dd className="text-ink-soft">{children}</dd></div>;
+}
+
+function SaveBadge({ s, onRetry }: { s: SessionState; onRetry?: () => void }) {
+  return (
+    <span role="status" className="inline-flex items-center gap-2 text-sm font-semibold">
+      {s.save === "saved" ? <span className="inline-flex items-center gap-1 text-emerald-700"><CircleCheck className="size-4" /> Guardado</span>
+        : s.save === "error" ? <span className="inline-flex items-center gap-1 text-red-700"><CircleX className="size-4" /> Sin guardar</span>
+          : <span className="inline-flex items-center gap-1 text-muted"><CloudUpload className="size-4" /> Guardando…</span>}
+      {s.save === "error" && onRetry && <Button size="sm" variant="outline" icon={<RefreshCw className="size-4" />} onClick={onRetry}>Reintentar</Button>}
+    </span>
+  );
+}
+
+function TotalsCard({ prep, children }: { prep: Preparation; children: React.ReactNode }) {
+  const t = prep.totals;
+  const rows: [string, Count, string?][] = [["Archivo original", t.original, "text-muted"], ["Del Excel (incluidas)", t.excel], ["Agregadas a mano", t.manual], ["Total del manifiesto", t.total, "font-bold text-ink"]];
+  const match = prep.declaredPackages == null ? null : prep.declaredPackages === t.batchOriginalPieces;
+  return (
+    <Card className="space-y-4 p-5">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <table className="text-sm" data-testid="totales">
+          <thead><tr className="text-[11px] font-bold uppercase tracking-wider text-subtle"><th /><th className="px-4 text-right">Guías</th><th className="px-4 text-right">Pedidos</th><th className="px-4 text-right">Piezas</th></tr></thead>
+          <tbody>{rows.map(([label, c, cls]) => <tr key={label} className={cls}><th scope="row" className="py-1 pr-4 text-left font-[inherit]">{label}</th><td className="px-4 text-right">{c.guides}</td><td className="px-4 text-right">{c.orders}</td><td className="px-4 text-right">{c.pieces}</td></tr>)}</tbody>
+        </table>
+        <div className="space-y-2 text-sm text-ink-soft">
+          <p><b>{t.clients}</b> clientes{t.excluded > 0 && <> · <b>{t.excluded}</b> guía(s) sin incluir</>}</p>
+          <p>{t.byType.map((x) => `${x.quantity} ${x.name}`).join(" · ") || "Sin bultos"}</p>
+          {match === true && <Badge tone="green" icon={CircleCheck}>El archivo coincide con lo que declara ({prep.declaredPackages})</Badge>}
+          {match === false && <Badge tone="red" icon={CircleX}>El archivo declara {prep.declaredPackages} bultos y se leyeron {t.batchOriginalPieces}</Badge>}
+        </div>
+      </div>
+      {children}
+    </Card>
+  );
+}
+
+function GuideRow({ r, d, prep, editable, first, last, open, canRoute, onToggle, onChange, onRelease, onMove, onEdit, onRemove, onRoute }: {
+  r: PreparationRow; d: RowDraft; prep: Preparation; editable: boolean; first: boolean; last: boolean; open: boolean; canRoute: boolean;
+  onToggle: () => void; onChange: (p: Partial<RowDraft>) => void; onRelease: () => void; onMove: (by: -1 | 1) => void; onEdit: () => void; onRemove: () => void; onRoute: () => void;
+}) {
+  const manual = r.source === "MANUAL";
+  // Las agregadas a mano se corrigen en su ventana (se validan completas); las del Excel, en el renglón.
+  const inline = editable && !manual;
+  const options = [r.recipient, ...r.suggestions].filter((x, i, all): x is Recipient => !!x && all.findIndex((y) => y?.id === x.id) === i);
+  const catalog = options.find((o) => o.id === d.recipientId);
+  const address = catalog ? catalog.address : d.address;
+  const pieces = piecesOf(d);
+  const setA = (k: keyof Address) => (e: React.ChangeEvent<HTMLInputElement>) => onChange({ address: { ...d.address, [k]: e.target.value } });
+  const setItem = (i: number, p: Partial<RowDraft["items"][number]>) => onChange({ items: d.items.map((x, j) => (j === i ? { ...x, ...p } : x)) });
+  const blur = (e: React.FocusEvent<HTMLTableRowElement>) => { if (!e.currentTarget.contains(e.relatedTarget)) onRelease(); };
+  return (
+    <Fragment>
+      <tr onBlur={blur} className={cn(!d.included && "opacity-60", d.included && r.issues.length > 0 && "bg-red-50/50")}>
+        <td className="px-4 py-3 align-top">
+          <div className="flex items-start gap-2">
+            <input type="checkbox" className="mt-2" aria-label={`Incluir guía de ${d.clientName}`} checked={d.included} disabled={!editable} onChange={(e) => onChange({ included: e.target.checked })} />
+            <div className="text-center"><span className="text-[13px] font-bold text-muted">{r.position}</span>
+              {editable && <span className="flex flex-col">
+                <button type="button" className="p-0.5 text-muted hover:text-brand-700 disabled:opacity-30" disabled={first} aria-label={`Subir ${d.clientName}`} onClick={() => onMove(-1)}><ArrowUp className="size-3.5" /></button>
+                <button type="button" className="p-0.5 text-muted hover:text-brand-700 disabled:opacity-30" disabled={last} aria-label={`Bajar ${d.clientName}`} onClick={() => onMove(1)}><ArrowDown className="size-3.5" /></button>
+              </span>}
+            </div>
+          </div>
+        </td>
+        <td className="max-w-80 px-3 py-3 align-top">
+          {inline ? <Input className="h-8 min-w-48 text-[13px] font-semibold" value={d.clientName} maxLength={120} aria-label="Cliente" onChange={(e) => onChange({ clientName: e.target.value })} />
+            : <p className="font-semibold text-ink">{d.clientName}</p>}
+          <p className="mt-1 text-[12px] text-muted">
+            {r.origin?.branch != null && <Badge tone="blue" size="sm">Sucursal {r.origin.branch} de {r.origin.branchCount}</Badge>} {joinAddress(address) || r.origin?.addressText || <span className="text-red-700">Sin dirección de entrega</span>}
+          </p>
+          {inline && options.length > 0 && (
+            <Select className="mt-1 h-8 text-[12px]" aria-label="Sucursal en el catálogo" value={String(d.recipientId ?? "new")}
+              onChange={(e) => {
+                const rec = options.find((o) => String(o.id) === e.target.value);
+                onChange(rec ? { recipientId: rec.id, subRoute: rec.subRoute ?? d.subRoute, destinationCode: rec.destinationCode ?? d.destinationCode } : { recipientId: null });
+              }}>
+              <option value="new">Cliente o sucursal nueva (dirección del archivo)</option>
+              {options.map((o) => <option key={o.id} value={o.id}>{o.fullName} — {joinAddress(o.address) || "sin dirección"}{o.subRoute ? ` · ${o.subRoute}` : ""}</option>)}
+            </Select>
+          )}
+          {!d.recipientId && <p className="mt-1 text-[12px] text-accent-700">Se dará de alta en el catálogo</p>}
+          <span className="mt-1 flex flex-wrap gap-3 text-[12px] font-semibold text-brand-700">
+            <button type="button" className="inline-flex items-center gap-1" aria-expanded={open} onClick={onToggle}><ChevronDown className={cn("size-3.5 transition", open && "rotate-180")} /> Dirección y notas</button>
+            {editable && manual && <button type="button" className="inline-flex items-center gap-1" onClick={onEdit}><Pencil className="size-3.5" /> Editar</button>}
+            {editable && manual && <button type="button" className="inline-flex items-center gap-1 text-red-600" onClick={onRemove}><Trash2 className="size-3.5" /> Quitar</button>}
+          </span>
+        </td>
+        <td className="px-3 py-3 align-top">{inline ? <Input className="h-8 w-36 min-w-36 font-mono text-[13px]" value={d.orders} maxLength={500} title={d.orders} aria-label="Pedidos" onChange={(e) => onChange({ orders: e.target.value })} /> : <span className="font-mono text-[13px]">{d.orders || "—"}</span>}
+          <p className="mt-1 text-[11px] text-subtle">{orderCount(d.orders)} pedido(s)</p></td>
+        <td className="px-3 py-3 align-top">
+          <div className="space-y-1">
+            {d.items.map((it, i) => inline ? (
+              <div key={i} className="flex items-center gap-1">
+                <Input className="h-8 w-14 min-w-14 px-1 text-center text-[13px] font-bold" inputMode="numeric" value={it.qty} placeholder="—" aria-label={`Cantidad de ${it.type}`} onChange={(e) => setItem(i, { qty: e.target.value.replace(/\D/g, "").slice(0, 4) })} />
+                <Input className="h-8 w-28 min-w-28 text-[13px]" list="tipos-bulto" value={it.type} maxLength={60} aria-label="Tipo de bulto" onChange={(e) => setItem(i, { type: e.target.value })} />
+                <button type="button" aria-label={`Quitar ${it.type}`} className="shrink-0 p-1.5 text-red-600" onClick={() => onChange({ items: d.items.filter((_, j) => j !== i) })}><Trash2 className="size-4 shrink-0" /></button>
+              </div>
+            ) : <p key={i}>{it.qty || "—"} {it.type}</p>)}
+            {inline && <button type="button" className="inline-flex items-center gap-1 text-[12px] font-semibold text-brand-700" onClick={() => onChange({ items: [...d.items, { type: PACK_TYPES.find((t) => !d.items.some((x) => x.type.toLowerCase() === t.toLowerCase())) ?? "Caja", qty: "" }] })}><Plus className="size-3.5" /> Tipo de bulto</button>}
+          </div>
+        </td>
+        <td className="px-3 py-3 text-right align-top"><span className="text-base font-bold text-ink">{pieces}</span>{r.origin && pieces !== r.origin.pieces && <p className="text-[11px] font-semibold text-accent-700">Archivo: {r.origin.pieces}</p>}</td>
+        <td className="px-3 py-3 align-top">{inline ? <div className="space-y-1">
+          <Input className="h-8 w-24 text-[13px]" value={d.route} maxLength={20} placeholder="Ruta" aria-label="Ruta del cliente" onChange={(e) => onChange({ route: e.target.value })} />
+          <Input className="h-8 w-24 font-mono text-[13px] uppercase" value={d.subRoute} maxLength={20} placeholder="Subruta" aria-label="Subruta" onChange={(e) => onChange({ subRoute: e.target.value.toUpperCase() })} />
+        </div> : <span>{d.route || "—"}<span className="block font-mono">{d.subRoute || "—"}</span></span>}</td>
+        <td className="px-3 py-3 align-top">{inline ? <Input className="h-8 w-20 font-mono uppercase" value={d.destinationCode} placeholder={prep.defaultDestination ?? ""} maxLength={5} aria-label="Plaza destino" onChange={(e) => onChange({ destinationCode: plaza(e.target.value) })} /> : <span className="font-mono">{d.destinationCode || prep.defaultDestination || "—"}</span>}</td>
+        <td className="max-w-64 px-4 py-3 align-top text-[13px]">
+          <Badge size="sm" tone={manual ? "orange" : "slate"}>{manual ? "Agregada a mano" : "Excel"}</Badge>
+          {r.guideId ? <Link href={`/guias/${r.guideId}`} className="mt-1 block font-semibold text-brand-700">{r.folio ? printedFolio(r.folio) : "Provisional (sin folio)"}</Link>
+            : !d.included ? <p className="mt-1 text-muted">No se generará</p>
+              : r.issues.length > 0 ? <ul className="mt-1 space-y-0.5 text-red-700">{r.issues.map((p) => <li key={p} className="flex gap-1"><TriangleAlert className="mt-0.5 size-3.5 shrink-0" />{p}</li>)}</ul>
+                : prep.status === "EN_PREPARACION" && <p className="mt-1 text-emerald-700">Lista</p>}
+          {inline && (d.allowDuplicateOrder || r.issues.some((p) => p.startsWith("El pedido"))) && (
+            <label className="mt-1 flex items-center gap-1"><input type="checkbox" checked={d.allowDuplicateOrder} onChange={(e) => onChange({ allowDuplicateOrder: e.target.checked })} /> Es otro envío</label>
+          )}
+          {r.warnings.length > 0 && <ul className="mt-1 space-y-0.5 text-accent-700">{r.warnings.map((w) => <li key={w}>Revisar: {w}</li>)}</ul>}
+        </td>
+      </tr>
+      {open && (
+        <tr onBlur={blur} className="bg-canvas/50">
+          <td />
+          <td colSpan={7} className="px-3 pb-4">
+            <div className="grid gap-3 pt-2 sm:grid-cols-3">
+              {inline && !d.recipientId ? <>
+                <Field label="Calle y número"><Input value={d.address.street ?? ""} maxLength={200} onChange={setA("street")} /></Field>
+                <Field label="Colonia"><Input value={d.address.neighborhood ?? ""} maxLength={120} onChange={setA("neighborhood")} /></Field>
+                <Field label="Ciudad / municipio"><Input value={d.address.city ?? ""} maxLength={120} onChange={setA("city")} /></Field>
+                <Field label="Estado"><Input value={d.address.state ?? ""} maxLength={120} onChange={setA("state")} /></Field>
+                <Field label="C.P."><Input value={d.address.zip ?? ""} maxLength={5} inputMode="numeric" onChange={(e) => onChange({ address: { ...d.address, zip: e.target.value.replace(/\D/g, "") } })} /></Field>
+              </> : <p className="text-sm sm:col-span-3"><b>Entrega:</b> {joinAddress(address) || "Sin dirección"}{catalog && inline && <span className="block text-[12px] text-muted">Es la dirección del catálogo. Si este envío va a otro lugar, elige «Cliente o sucursal nueva» en el renglón.</span>}</p>}
+              {inline ? <Field label="Notas" className="sm:col-span-3"><Textarea rows={2} className="min-h-16" maxLength={1000} value={d.notes} onChange={(e) => onChange({ notes: e.target.value })} /></Field>
+                : d.notes && <p className="text-sm sm:col-span-3"><b>Notas:</b> {d.notes}</p>}
+              {r.origin && <p className="text-[12px] text-muted sm:col-span-3">En el archivo: {r.origin.addressText || "sin dirección"} · {r.origin.pieces} piezas{r.packages.length > 0 && <> · LPN: {r.packages.map((l) => `${l.lpn ?? "—"} (${l.type}${l.order ? ` / ${l.order}` : ""})`).join(", ")}</>}</p>}
+              {canRoute && prep.shippingRoute && <div className="sm:col-span-3"><Button size="sm" variant="outline" icon={<Route className="size-4" />} onClick={onRoute}>Pasar sólo esta guía a otra ruta de embarque</Button></div>}
+            </div>
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}
+
+function RouteDialog({ prep, row, session, onClose, onMoved }: { prep: Preparation; row?: PreparationRow; session: PreparationSession; onClose: () => void; onMoved: (p: Preparation) => void }) {
+  const routes = useShippingRoutes(true);
+  const [routeId, setRouteId] = useState("");
+  const [reason, setReason] = useState("");
+  const needsReason = !!prep.shippingRoute;
+  const m = useMutation({
+    mutationFn: () => session.action((id, version) => api.post<Preparation>(`/preparations/${id}${row ? `/rows/${row.id}` : ""}/route`, { version, shippingRouteId: Number(routeId), reason: reason.trim() || undefined })),
+    onSuccess: (p) => { onClose(); onMoved(p); },
+  });
+  return (
+    <Modal open onClose={() => !m.isPending && onClose()} size="sm" icon={<Route className="size-5" />} title={row ? "Pasar la guía a otra ruta" : "Ruta de embarque"}
+      description={row ? `${row.clientName} pasa a la preparación de la otra ruta.` : "Si el archivo ya tiene otra preparación en esa ruta, se juntan."}
+      footer={<><Button variant="outline" onClick={onClose} disabled={m.isPending}>Cancelar</Button><Button loading={m.isPending} disabled={!routeId || m.isPending || (needsReason && !reason.trim())} onClick={() => m.mutate()}>Guardar ruta</Button></>}>
+      <div className="space-y-4">
+        <Field label="Ruta" required><Select value={routeId} onChange={(e) => setRouteId(e.target.value)}>
+          <option value="">Selecciona…</option>{routes.data?.filter((r) => r.id !== prep.shippingRoute?.id).map((r) => <option key={r.id} value={r.id}>{r.code} · {r.name}</option>)}
+        </Select></Field>
+        {needsReason && <Field label="Motivo del cambio" required><Textarea rows={2} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>}
+        <InlineError message={m.error ? errorMessage(m.error) : null} />
+      </div>
+    </Modal>
+  );
+}
+
+function ReviewDialog({ prep, session, onClose, onDone }: { prep: Preparation; session: PreparationSession; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const rows = prep.rows.filter((r) => r.included);
+  const t = prep.totals;
+  const branches = new Set(rows.map((r) => r.recipientId ?? `${r.clientName}|${joinAddress(r.address)}`.toLowerCase())).size;
+  const issues = rows.filter((r) => r.issues.length > 0);
+  const warnings = rows.filter((r) => r.warnings.length > 0);
+  const m = useMutation({
+    mutationFn: (assignFolios: boolean) => session.action((id, version) => api.post<Preparation>(`/preparations/${id}/confirm`, { version, assignFolios })),
+    onSuccess: (p, folios) => {
+      toast.success(`${p.rows.filter((r) => r.guideId).length} guías generadas en ${p.manifest?.name ?? "su manifiesto"}`, folios ? "Ya tienen folio." : "Quedaron provisionales, sin folio.");
+      onDone();
+    },
+  });
+  const blocked = issues.length > 0 || !prep.shippingRoute || m.isPending;
+  const problems = m.error instanceof ApiError ? (m.error.data.problems as string[] | undefined) : undefined;
+  const stats: [string, number][] = [["Guías", t.total.guides], ["Clientes", t.clients], ["Sucursales", branches], ["Pedidos", t.total.orders], ["Piezas", t.total.pieces], ["Del Excel", t.excel.guides], ["A mano", t.manual.guides]];
+  return (
+    <Modal open onClose={() => !m.isPending && onClose()} size="xl" icon={<CircleCheck className="size-5" />} title="Revisar y generar guías"
+      description={`${prep.number} · ${prep.sender.name}. Se generan todas o ninguna; todavía no se cierra ni se despacha el manifiesto.`}
+      footer={<>
+        <Button variant="outline" onClick={onClose} disabled={m.isPending}>Volver a editar</Button>
+        <Button variant={prep.canAssignFolios ? "outline" : "primary"} disabled={blocked} loading={m.isPending && m.variables === false} onClick={() => m.mutate(false)}>Enviar como provisionales (sin folio)</Button>
+        {prep.canAssignFolios && <Button disabled={blocked} loading={m.isPending && m.variables === true} icon={<CircleCheck className="size-4" />} onClick={() => m.mutate(true)}>Confirmar {t.total.guides} guías con folio</Button>}
+      </>}>
+      <div className="space-y-4 text-sm">
+        <p>Ruta de embarque: <b className={prep.shippingRoute ? "text-ink" : "text-red-700"}>{prep.shippingRoute?.name ?? "falta elegirla"}</b></p>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">{stats.map(([l, v]) => <div key={l} className="rounded-xl bg-canvas px-3 py-2"><p className="text-[11px] font-bold uppercase tracking-wider text-subtle">{l}</p><p className="text-xl font-bold text-ink">{v}</p></div>)}</div>
+        <p><b>Tipos de bulto:</b> {t.byType.map((x) => `${x.quantity} ${x.name}`).join(" · ")}</p>
+        <p className="text-muted">Excel: {t.excel.guides} guías, {t.excel.orders} pedidos, {t.excel.pieces} piezas. A mano: {t.manual.guides} guías, {t.manual.orders} pedidos, {t.manual.pieces} piezas.{t.excluded > 0 && ` ${t.excluded} guía(s) no se incluyen.`}</p>
+        {prep.notes && <p><b>Observaciones:</b> {prep.notes}</p>}
+        {issues.length > 0 && <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-red-700"><p className="font-bold">Corrige antes de generar</p><ul className="mt-1 list-disc pl-5">{issues.map((r) => <li key={r.id}>{r.clientName}: {r.issues.join(" ")}</li>)}</ul></div>}
+        {warnings.length > 0 && <div className="rounded-xl border border-accent-100 bg-accent-50 p-3 text-accent-700"><p className="font-bold">Advertencias por revisar</p><ul className="mt-1 list-disc pl-5">{warnings.map((r) => <li key={r.id}>{r.clientName}: {r.warnings.join(" ")}</li>)}</ul></div>}
+        <div className="max-h-72 overflow-auto rounded-xl border border-line">
+          <table className="w-full min-w-[640px] text-left text-[13px]">
+            <thead className="sticky top-0 bg-canvas text-[11px] uppercase tracking-wider text-subtle"><tr><th className="px-3 py-2">#</th><th>Cliente y sucursal</th><th>Pedido(s)</th><th>Subruta</th><th>Bultos</th><th className="pr-3 text-right">Piezas</th></tr></thead>
+            <tbody className="divide-y divide-line-soft">{rows.map((r) => (
+              <tr key={r.id}><td className="px-3 py-2">{r.position}</td><td className="py-2"><b className="text-ink">{r.clientName}</b>{r.source === "MANUAL" && <span className="ml-1.5 text-accent-700">(a mano)</span>}<span className="block text-muted">{joinAddress(r.recipient?.address ?? r.address)}</span></td>
+                <td className="py-2 font-mono">{r.orders ?? "—"}</td><td className="py-2 font-mono">{r.subRoute ?? "—"}</td><td className="py-2">{r.items.map((i) => `${i.quantity ?? "—"} ${i.type}`).join(", ")}</td><td className="py-2 pr-3 text-right font-bold">{piecesOf(draftOf(r))}</td></tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <InlineError message={m.error ? errorMessage(m.error) : null} />
+        {problems && problems.length > 3 && <ul className="list-disc pl-5 text-red-700">{problems.map((p) => <li key={p}>{p}</li>)}</ul>}
+      </div>
+    </Modal>
+  );
+}
+
+function CancelDialog({ prep, session, onClose }: { prep: Preparation; session: PreparationSession; onClose: () => void }) {
+  const invalidate = useInvalidateOperation();
+  const [reason, setReason] = useState("");
+  const m = useMutation({
+    mutationFn: () => session.action((id, version) => api.post<Preparation>(`/preparations/${id}/cancel`, { version, reason: reason.trim() })),
+    onSuccess: () => { void invalidate(); onClose(); },
+  });
+  return (
+    <Modal open onClose={() => !m.isPending && onClose()} size="sm" title={`Cancelar ${prep.number}`} description="No se genera ninguna guía ni se gasta folio. Queda en el historial y podrás volver a subir el archivo."
+      footer={<><Button variant="outline" onClick={onClose} disabled={m.isPending}>Volver</Button><Button variant="danger" loading={m.isPending} disabled={!reason.trim() || m.isPending} onClick={() => m.mutate()}>Cancelar preparación</Button></>}>
+      <Field label="Motivo" required><Textarea rows={2} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+      <div className="mt-3"><InlineError message={m.error ? errorMessage(m.error) : null} /></div>
+    </Modal>
+  );
+}
+
+/** Las guías provisionales salen del manifiesto y se cancelan; no se pierde ningún folio. */
+function DiscardDialog({ prep, onClose, onDone }: { prep: Preparation; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const m = useMutation({
+    mutationFn: () => api.post<{ discarded: number }>(`/guides/import/batches/${prep.batchId}/discard`),
+    onSuccess: (r) => { toast.success(`${r.discarded} guías provisionales canceladas`, "No se usó ningún folio."); onDone(); },
+  });
+  return (
+    <Modal open onClose={() => !m.isPending && onClose()} size="sm" title="Cancelar importación"
+      description="Las guías provisionales de este archivo (en todas sus rutas) salen del manifiesto y se cancelan. Las que ya tienen folio no cambian. Podrás volver a subir el archivo."
+      footer={<><Button variant="outline" onClick={onClose} disabled={m.isPending}>Volver</Button><Button variant="danger" loading={m.isPending} disabled={m.isPending} onClick={() => m.mutate()}>Cancelar importación</Button></>}>
+      <InlineError message={m.error ? errorMessage(m.error) : null} />
+    </Modal>
   );
 }

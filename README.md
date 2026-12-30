@@ -36,7 +36,7 @@ Roles: **Administrador**, **Operaciones** (rutas, manifiestos, Viaja/No viaja, d
 | `/dashboard` | Indicadores del backend | Admin |
 | `/inicio` | Portal del cliente: gráfica del día (entregadas / en tránsito / pendientes) | Remitente |
 | `/guias/nueva` | Captura con carrito de bultos (cantidad vacía), NO APLICA, subruta, ruta de embarque, revisión y confirmación explícita (Enter no confirma) | Remitente, Admin |
-| `/guias/importar` | Reporte de carga (Excel): tabla editable, validación, resumen y generación masiva idempotente | Remitente, Admin |
+| `/guias/importar` | Reporte de carga (Excel): se guarda solo como manifiesto en preparación, guías a mano, retomar en otra sesión, resumen y generación de todas o ninguna | Remitente, Admin |
 | `/rutas` | Rutas de embarque: manifiesto en preparación, guías por estado, alta/edición | Operaciones, Admin, Encargado (consulta) |
 | `/guias`, `/guias/[id]` | Guías / mis guías / mis envíos, detalle, historial, acciones y PDF | Según alcance |
 | `/destinatarios` | Catálogo, búsqueda sin acentos, importación Excel/CSV con correspondencia de columnas | Remitente (los suyos), Admin |

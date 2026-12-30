@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
-  ArrowLeft, Ban, CircleCheck, ClipboardList, Hand, MapPin, MessageSquarePlus, PackageCheck, Pencil, Play, Route, ShieldCheck, Truck,
+  ArrowLeft, ArrowLeftRight, Ban, CircleCheck, ClipboardList, Hand, MessageSquarePlus, PackageCheck, Pencil, Play, Route, ShieldCheck, Truck,
   TriangleAlert, Warehouse,
 } from "lucide-react";
 import { InlineError, MovementTimeline, QueryState } from "@/components/app/common";
@@ -12,21 +12,17 @@ import { GuideStatusBadge, ManifestStatusBadge } from "@/components/app/status";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/form";
+import { DeliveryPlace } from "@/components/shared/delivery-place";
 import { Modal } from "@/components/ui/overlay";
 import { Card, CardHeader, InfoRow } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { api, errorMessage } from "@/lib/api/client";
-import { useConcepts, useGuide, useInvalidateOperation, useShippingRoutes } from "@/lib/api/hooks";
+import { useConcepts, useGuide, useGuideLocations, useInvalidateOperation, useShippingRoutes } from "@/lib/api/hooks";
 import type { Guide } from "@/lib/api/types";
 import { fmtDate, fmtDateTime, joinAddress, printedFolio, uuid } from "@/lib/format";
 import { GuideActionDialog, type ActionKind } from "./guide-actions";
 import { type CartLine, GuideForm, PACK_TYPES, PackageCart, cartFromDraft, piecesLabel, qtyOf, sameName } from "./guide-form";
 import { GuidePrintButtons } from "./guide-print";
-
-/** Enlace a Google Maps con la dirección (no es seguimiento GPS). */
-export function mapsLink(address: string) {
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`;
-}
 
 export function GuideDetail({ id }: { id: number }) {
   const q = useGuide(id);
@@ -34,7 +30,7 @@ export function GuideDetail({ id }: { id: number }) {
   const invalidate = useInvalidateOperation();
   const [action, setAction] = useState<ActionKind | null>(null);
   const [editing, setEditing] = useState(false);
-  const [dialog, setDialog] = useState<"route" | "correct" | null>(null);
+  const [dialog, setDialog] = useState<"route" | "correct" | "transfer" | null>(null);
 
   const confirm = useMutation({
     mutationFn: (g: Guide) => api.post<Guide>(`/guides/${g.id}/confirm`, undefined, { version: g.version }),
@@ -51,17 +47,18 @@ export function GuideDetail({ id }: { id: number }) {
         </>
       ) : (
         <Detail g={q.data} onAction={setAction} onEdit={() => setEditing(true)} onConfirm={() => confirm.mutate(q.data!)} confirming={confirm.isPending}
-          onRoute={() => setDialog("route")} onCorrect={() => setDialog("correct")} />
+          onRoute={() => setDialog("route")} onCorrect={() => setDialog("correct")} onTransfer={() => setDialog("transfer")} />
       ))}
       {q.data && <GuideActionDialog guide={q.data} kind={action} onClose={() => setAction(null)} />}
       {q.data && dialog === "route" && <RouteChangeDialog guide={q.data} onClose={() => setDialog(null)} />}
+      {q.data && dialog === "transfer" && <TransferDialog guide={q.data} onClose={() => setDialog(null)} />}
       {q.data && dialog === "correct" && <CorrectionDialog guide={q.data} onClose={() => setDialog(null)} />}
     </QueryState>
   );
 }
 
-function Detail({ g, onAction, onEdit, onConfirm, confirming, onRoute, onCorrect }: {
-  g: Guide; onAction: (k: ActionKind) => void; onEdit: () => void; onConfirm: () => void; confirming: boolean; onRoute: () => void; onCorrect: () => void;
+function Detail({ g, onAction, onEdit, onConfirm, confirming, onRoute, onCorrect, onTransfer }: {
+  g: Guide; onAction: (k: ActionKind) => void; onEdit: () => void; onConfirm: () => void; confirming: boolean; onRoute: () => void; onCorrect: () => void; onTransfer: () => void;
 }) {
   const a = new Set(g.allowedActions);
   const address = joinAddress(g.recipient.address);
@@ -83,6 +80,7 @@ function Detail({ g, onAction, onEdit, onConfirm, confirming, onRoute, onCorrect
           {a.has("EDIT") && <Button variant="outline" onClick={onEdit} icon={<Pencil className="size-4" />}>Editar</Button>}
           {a.has("CORRECT") && <Button variant="outline" onClick={onCorrect} icon={<ShieldCheck className="size-4" />}>Corregir (administrador)</Button>}
           {a.has("CHANGE_ROUTE") && <Button variant="outline" onClick={onRoute} icon={<Route className="size-4" />}>Cambiar ruta</Button>}
+          {a.has("TRANSFER") && <Button variant="outline" onClick={onTransfer} icon={<ArrowLeftRight className="size-4" />}>Trasladar de local</Button>}
           {a.has("RECEIVE") && <Button onClick={() => onAction("RECEIVE")} icon={<Warehouse className="size-4" />}>Recibir en destino</Button>}
           {a.has("DELIVER") && <Button onClick={() => onAction("DELIVER")} icon={<PackageCheck className="size-4" />}>Confirmar entrega</Button>}
           {(a.has("ASSIGN") || a.has("REASSIGN")) && <Button variant="outline" onClick={() => onAction("ASSIGN")} icon={<Truck className="size-4" />}>{a.has("REASSIGN") ? "Reasignar" : "Asignar repartidor"}</Button>}
@@ -122,11 +120,7 @@ function Detail({ g, onAction, onEdit, onConfirm, confirming, onRoute, onCorrect
               {g.recipient.phone && <p className="text-sm text-muted">{g.recipient.phone}</p>}
               <p className="mt-1 text-sm text-ink-soft">{address || "Sin dirección"}</p>
               {g.recipient.address.references && <p className="text-[13px] text-muted">Ref.: {g.recipient.address.references}</p>}
-              {address && (
-                <a href={mapsLink(address)} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-sm font-semibold text-brand-700">
-                  <MapPin className="size-4" /> Abrir dirección en Google Maps
-                </a>
-              )}
+              <DeliveryPlace guide={g} />
             </Card>
           </div>
           <Card>
@@ -178,6 +172,7 @@ function Detail({ g, onAction, onEdit, onConfirm, confirming, onRoute, onCorrect
                 </Link>
               ) : <p className="text-muted">Sin manifiesto</p>}
             </div>
+            <div className="text-sm"><p className="font-semibold text-ink">Local o centro actual</p><p className="text-muted">{g.currentLocation ?? "Sin registrar"}</p></div>
             <div className="text-sm"><p className="font-semibold text-ink">Repartidor</p><p className="text-muted">{g.assignment ? `${g.assignment.courierName} · desde ${fmtDateTime(g.assignment.assignedAt)}` : "Sin asignar"}</p></div>
             <div className="text-sm"><p className="font-semibold text-ink">Recepción en destino</p><p className="text-muted">{g.reception ? `${fmtDateTime(g.reception.receivedAt)}${g.reception.location ? ` · ${g.reception.location}` : ""}${g.reception.hasDifferences ? ` · Diferencias: ${g.reception.differences}` : ""}` : "Pendiente"}</p></div>
             <div className="text-sm"><p className="font-semibold text-ink">Entrega final</p><p className="text-muted">{g.delivery ? `${fmtDateTime(g.delivery.deliveredAt)} · Recibió ${g.delivery.receivedByName}` : "Pendiente"}</p></div>
@@ -229,6 +224,32 @@ function RouteChangeDialog({ guide, onClose }: { guide: Guide; onClose: () => vo
   );
 }
 
+/** Traslado entre locales o centros: con motivo; queda en el historial. No cambia la ruta ni el estado. */
+function TransferDialog({ guide, onClose }: { guide: Guide; onClose: () => void }) {
+  const locations = useGuideLocations();
+  const toast = useToast();
+  const invalidate = useInvalidateOperation();
+  const [location, setLocation] = useState("");
+  const [reason, setReason] = useState("");
+  const m = useMutation({
+    mutationFn: () => api.post<Guide>(`/guides/${guide.id}/transfer`, { location: location.trim(), reason: reason.trim(), version: guide.version }),
+    onSuccess: async (g) => { await invalidate(); toast.success(`Guía trasladada a ${g.currentLocation}`, "Quedó registrado en el historial."); onClose(); },
+  });
+  return (
+    <Modal open onClose={onClose} title="Trasladar a otro local o centro" size="sm" icon={<ArrowLeftRight className="size-5 text-accent-600" />}
+      description={`Ahora está en: ${guide.currentLocation ?? "sin registrar"}. No cambia la ruta de embarque ni el estado de la guía.`}
+      footer={<><Button variant="outline" onClick={onClose}>Cancelar</Button>
+        <Button loading={m.isPending} disabled={!location.trim() || !reason.trim() || m.isPending} onClick={() => m.mutate()}>Registrar traslado</Button></>}>
+      <div className="space-y-4">
+        <Field label="Local o centro de destino" required hint="Elige uno ya usado o escribe otro"><Input value={location} list="locales-guia" maxLength={120} onChange={(e) => setLocation(e.target.value)} /></Field>
+        <datalist id="locales-guia">{locations.data?.map((l) => <option key={l} value={l} />)}</datalist>
+        <Field label="Motivo" required><Textarea rows={2} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+        <InlineError message={m.error ? errorMessage(m.error) : null} />
+      </div>
+    </Modal>
+  );
+}
+
 /** Corrección auditada (sólo administrador; el backend lo valida): guarda antes/después, usuario, fecha y motivo. */
 function CorrectionDialog({ guide, onClose }: { guide: Guide; onClose: () => void }) {
   const toast = useToast();
@@ -268,7 +289,7 @@ function CorrectionDialog({ guide, onClose }: { guide: Guide; onClose: () => voi
       <div className="space-y-4" onKeyDown={(e) => { if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") e.preventDefault(); }}>
         <Field label="Motivo de la corrección" required><Textarea rows={2} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
         <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="Pedido(s)"><Input value={order} maxLength={80} onChange={(e) => setOrder(e.target.value)} /></Field>
+          <Field label="Pedido(s)"><Input value={order} maxLength={500} onChange={(e) => setOrder(e.target.value)} /></Field>
           <Field label="Subruta"><Input value={subRoute} maxLength={20} className="font-mono uppercase" onChange={(e) => setSubRoute(e.target.value.toUpperCase())} /></Field>
           <Field label="Referencia CD"><Input value={cd} maxLength={80} onChange={(e) => setCd(e.target.value)} /></Field>
           <Field label="Plaza destino"><Input value={destination} maxLength={5} className="font-mono uppercase" onChange={(e) => setDestination(e.target.value.replace(/[^a-zA-Z]/g, "").toUpperCase())} /></Field>

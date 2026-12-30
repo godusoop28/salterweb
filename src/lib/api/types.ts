@@ -88,7 +88,7 @@ export type GuideStatus =
 
 export type GuideAction =
   | "EDIT" | "CONFIRM" | "CANCEL" | "CORRECT" | "HOLD" | "RELEASE" | "RECEIVE" | "DELIVER"
-  | "REPORT_INCIDENT" | "ASSIGN" | "REASSIGN" | "PDF" | "CHANGE_ROUTE";
+  | "REPORT_INCIDENT" | "ASSIGN" | "REASSIGN" | "PDF" | "CHANGE_ROUTE" | "TRANSFER";
 
 export interface GuideSummary {
   id: number; folio?: string; reference: string; status: GuideStatus; statusLabel: string; senderId: number;
@@ -125,6 +125,10 @@ export interface Guide {
   reception?: { receivedAt: string; location?: string; receivedCount?: number; hasDifferences: boolean; differences?: string; notes?: string };
   delivery?: { deliveredAt: string; receivedByName: string; notes?: string };
   openIncidentId?: number; movements: Movement[]; allowedActions: GuideAction[]; version: number;
+  /** Local o centro donde está ahora (último traslado o recepción). */
+  currentLocation?: string;
+  /** Coordenadas del local de entrega capturadas en el catálogo (no es rastreo GPS). */
+  location?: { latitude: number; longitude: number; verified: boolean };
 }
 
 /** Datos de traslado del formato oficial de guía: PBA → OAX, dimensiones, servicio y fecha compromiso. */
@@ -150,7 +154,41 @@ export interface GuideRequest {
   /** Generar aunque el pedido ya esté en otra guía vigente del remitente. */
   allowDuplicateOrder?: boolean;
   subRoute?: string; shippingRouteId?: number; routeChangeReason?: string;
+  /** Guía extemporánea: se agrega provisional al final de este manifiesto en preparación y toma folio al cerrarlo. */
+  manifestId?: number;
 }
+
+// ─────────── Preparación de manifiestos desde Excel ───────────
+export interface Count { guides: number; orders: number; pieces: number }
+export type PreparationStatus = "EN_PREPARACION" | "CONFIRMADA" | "CANCELADA";
+export interface PreparationItem { type: string; quantity?: number }
+export interface PreparationRow {
+  id: number; requestId: string; position: number; source: "EXCEL" | "MANUAL"; included: boolean;
+  /** Sucursal del catálogo; sin valor = cliente o sucursal nueva con la dirección capturada. */
+  recipientId?: number; recipient?: Recipient; clientName: string; address?: Address; orders?: string; route?: string; subRoute?: string;
+  destinationCode?: string; items: PreparationItem[]; packages: { lpn?: string; type: string; order?: string }[]; notes?: string;
+  allowDuplicateOrder: boolean;
+  /** Lo que traía el archivo (no cambia al editar). */
+  origin?: { pieces: number; types: { name: string; quantity: number }[]; orders: string[]; addressText?: string; matchType?: string;
+    suggestionIds: number[]; branch?: number; branchCount: number; warnings: string[]; fileNotes?: string };
+  suggestions: Recipient[]; issues: string[]; warnings: string[]; guideId?: number; folio?: string;
+}
+export interface PreparationSibling { id: number; number: string; shippingRoute?: Ref; status: PreparationStatus; guides: number; pieces: number }
+export interface Preparation {
+  id: number; number: string; batchId: number; sender: Ref; shippingRoute?: Ref; defaultShippingRouteId?: number; routeChangeReason?: string;
+  status: PreparationStatus; fileName?: string; load?: string; fileRoute?: string; declaredPackages?: number; notes?: string;
+  defaultDestination?: string; serviceType?: string; keepLpn: boolean; notesFromFile: boolean;
+  ignoredRows: { row: number; text: string; reason: string }[]; manifest?: Ref; cancelReason?: string; createdBy?: Ref; createdAt: string;
+  updatedBy?: Ref; updatedAt: string; confirmedBy?: Ref; confirmedAt?: string; version: number; rows: PreparationRow[];
+  totals: { original: Count; excel: Count; manual: Count; total: Count; clients: number; excluded: number;
+    byType: { name: string; quantity: number }[]; batchOriginalPieces: number };
+  siblings: PreparationSibling[]; canEdit: boolean; canAssignFolios: boolean;
+}
+export interface PreparationSummary {
+  id: number; number: string; sender: Ref; shippingRoute?: Ref; status: PreparationStatus; fileName?: string; load?: string; total: Count;
+  manualGuides: number; manifest?: Ref; createdBy?: Ref; createdAt: string; updatedBy?: Ref; updatedAt: string;
+}
+export interface PreparationImport { resumed: boolean; messages: string[]; preparations: PreparationSibling[]; current: Preparation }
 
 // ─────────── Manifiestos ───────────
 export type ManifestStatus = "BORRADOR" | "CERRADO" | "DESPACHADO";
@@ -162,6 +200,10 @@ export interface ManifestSummary {
 export interface ManifestEntry {
   guideId: number; folio?: string; travels: boolean; active: boolean; travelReason?: string; travelChangedBy?: Ref;
   travelChangedAt?: string; orders: number; piecesByType: Record<string, number>;
+  /** Borrador sin folio: lo recibe al cerrar el manifiesto, en el orden de la lista. */
+  provisional: boolean;
+  /** Folio que tomaría si se cerrara ahora (orientativo). */
+  estimatedFolio?: string;
 }
 export interface ManifestReview {
   guides: number; travelling: number; notTravelling: number; orders: number; boxes: number; pieces: number; travellingPieces: number;
@@ -170,13 +212,15 @@ export interface ManifestReview {
     piecesInOtherManifests: number; piecesWithoutManifest: number; guidesInBatch: number; difference?: number }[];
   routeChanges: { guideId: number; folio?: string; from: string; to: string; by?: string; at: string; reason?: string }[];
   warnings: string[];
+  /** Guías que vienen del Excel y guías capturadas a mano, por separado. */
+  excel: Count; manual: Count;
 }
 export interface Manifest extends ManifestSummary {
   notes?: string; closedBy?: Ref; packageCount: number; guides: GuideSummary[];
   dispatch?: { dispatchedAt: string; dispatchedBy?: Ref; courierId?: number; courierName?: string; vehicle?: string; notes?: string; guideCount: number };
   authorization?: { authorizedAt: string; authorizedBy?: Ref; notes?: string };
   entries: ManifestEntry[]; review: ManifestReview; notTravelledHistory: GuideSummary[];
-  allowedActions: ("EDIT" | "CLOSE" | "DELETE" | "REOPEN" | "AUTHORIZE" | "DISPATCH" | "TRAVEL" | "PDF")[];
+  allowedActions: ("EDIT" | "CLOSE" | "DELETE" | "REOPEN" | "AUTHORIZE" | "DISPATCH" | "TRAVEL" | "PDF" | "ADD_GUIDE" | "DISCARD_PROVISIONAL" | "CONFIRM_GUIDES")[];
 }
 
 // ─────────── Operación ───────────
@@ -221,6 +265,7 @@ export interface ReportSummary {
   byShift: { shift: string; guides: number; confirmed: number }[];
   movementsByDay: { day: string; created: number; confirmed: number; dispatched: number; received: number; delivered: number; incidents: number; total: number }[];
   byCourier: { courier_id: number; courier: string; active_assignments: number; guides_assigned: number; guides_transported: number;
+    orders_transported: number; pieces_transported: number;
     delivered: number; orders_delivered: number; pieces_delivered: number }[];
   bySender: { sender_id: number; sender: string; guides: number }[];
   /** Productividad por usuario que elaboró (nombre, no correo). */

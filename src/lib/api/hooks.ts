@@ -4,7 +4,7 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import { api } from "./client";
 import type {
   Concept, Courier, CourierAssignment, CourierHistoryItem, DayStatus, Guide, GuideStatus, GuideSummary, Incident, Manifest,
-  ManifestSummary, Page, PermissionInfo, Recipient, ReportSummary, RoleInfo, RouteOverview, Sender, ServiceOption, Shift,
+  ManifestSummary, Page, PermissionInfo, PreparationSummary, Recipient, Ref, ReportSummary, RoleInfo, RouteOverview, Sender, ServiceOption, Shift,
   ShippingRoute, UserAccount,
 } from "./types";
 
@@ -12,6 +12,7 @@ import type {
 export const qk = {
   guides: ["guides"] as const,
   manifests: ["manifests"] as const,
+  preparations: ["preparations"] as const,
   recipients: ["recipients"] as const,
   incidents: ["incidents"] as const,
   reports: ["reports"] as const,
@@ -74,7 +75,7 @@ export function useCouriers(active?: boolean, enabled = true) {
   return useQuery({ queryKey: [...qk.couriers, active], queryFn: () => api.get<Courier[]>("/couriers", { active }), enabled });
 }
 
-export function useManifests(params: { status?: string; shiftId?: number; senderId?: number; shippingRouteId?: number; from?: string; to?: string; page?: number }, enabled = true) {
+export function useManifests(params: { status?: string; shiftId?: number; senderId?: number; shippingRouteId?: number; createdById?: number; from?: string; to?: string; page?: number }, enabled = true) {
   return useQuery({
     enabled,
     queryKey: [...qk.manifests, "list", params],
@@ -92,6 +93,32 @@ export function useEligibleGuides(params: { shiftId?: number; senderId?: number;
     queryKey: [...qk.manifests, "eligible", params],
     queryFn: () => api.get<Page<GuideSummary>>("/manifests/eligible-guides", { ...params, size: 200 }),
   });
+}
+
+/** Usuarios que han elaborado manifiestos (filtro). */
+export function useManifestCreators() {
+  return useQuery({ queryKey: [...qk.manifests, "creators"], queryFn: () => api.get<Ref[]>("/manifests/creators"), staleTime: 60_000 });
+}
+
+export interface PreparationFilters { status?: string; senderId?: number; shippingRouteId?: number; userId?: number; from?: string; to?: string; page?: number; size?: number }
+
+/** Manifiestos en preparación guardados en el servidor. */
+export function usePreparations(f: PreparationFilters) {
+  return useQuery({
+    queryKey: [...qk.preparations, "list", f],
+    queryFn: () => api.get<Page<PreparationSummary>>("/preparations", { ...f }),
+    placeholderData: keepPreviousData,
+    staleTime: 0,
+  });
+}
+
+export function usePreparationCreators() {
+  return useQuery({ queryKey: [...qk.preparations, "creators"], queryFn: () => api.get<Ref[]>("/preparations/creators"), staleTime: 60_000 });
+}
+
+/** Locales o centros ya usados en traslados y recepciones (sugerencias al trasladar). */
+export function useGuideLocations(enabled = true) {
+  return useQuery({ queryKey: [...qk.guides, "locations"], queryFn: () => api.get<string[]>("/guides/locations"), enabled });
 }
 
 export function useIncidents(params: { status?: string; severity?: string; q?: string; page?: number }) {
@@ -152,6 +179,7 @@ export function useInvalidateOperation() {
     Promise.all([
       qc.invalidateQueries({ queryKey: qk.guides }),
       qc.invalidateQueries({ queryKey: qk.manifests }),
+      qc.invalidateQueries({ queryKey: [...qk.preparations, "list"] }),
       qc.invalidateQueries({ queryKey: qk.incidents }),
       qc.invalidateQueries({ queryKey: qk.reports }),
       qc.invalidateQueries({ queryKey: qk.courierMe }),

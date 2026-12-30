@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
-  ArrowLeft, ClipboardCheck, ClipboardList, Download, Eye, Lock, Plus, Printer, RotateCcw, Save, ShieldCheck, Trash2, TriangleAlert, Truck, Unlock,
+  ArrowLeft, CircleCheck, ClipboardCheck, ClipboardList, Download, Eye, FilePlus2, Lock, Plus, Printer, RotateCcw, Save, ShieldCheck, Trash2, TriangleAlert, Truck, Unlock, XCircle,
 } from "lucide-react";
 import { InlineError, ProvisionalNote, QueryState, Table } from "@/components/app/common";
 import { GuideStatusBadge, ManifestStatusBadge } from "@/components/app/status";
@@ -17,7 +17,7 @@ import { ConfirmDialog, Modal } from "@/components/ui/overlay";
 import { Card, EmptyState, InfoRow, PageHeader, Pagination } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { api, downloadFile, errorMessage } from "@/lib/api/client";
-import { useCouriers, useEligibleGuides, useInvalidateOperation, useManifest, useManifests, useSenders, useShifts, useShippingRoutes } from "@/lib/api/hooks";
+import { useCouriers, useEligibleGuides, useInvalidateOperation, useManifest, useManifestCreators, useManifests, useSenders, useShifts, useShippingRoutes } from "@/lib/api/hooks";
 import type { GuideSummary, Manifest, ManifestStatus } from "@/lib/api/types";
 import { fmtDate, fmtDateTime, printedFolio, todayKey } from "@/lib/format";
 import { useSession } from "@/lib/session";
@@ -30,13 +30,20 @@ export function ManifestsList() {
   const [routeId, setRouteId] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
+  const senders = useSenders({});
+  const creators = useManifestCreators();
+  const [senderId, setSenderId] = useState("");
+  const [creatorId, setCreatorId] = useState("");
   const [page, setPage] = useState(1);
-  const q = useManifests({ status: status || undefined, shippingRouteId: routeId ? Number(routeId) : undefined, from: from || undefined, to: to || undefined, page: page - 1 });
+  const q = useManifests({ senderId: senderId ? Number(senderId) : undefined, createdById: creatorId ? Number(creatorId) : undefined, status: status || undefined, shippingRouteId: routeId ? Number(routeId) : undefined, from: from || undefined, to: to || undefined, page: page - 1 });
   return (
     <>
       <PageHeader title="Manifiestos y salidas" description="Organizados por ruta de embarque: las guías confirmadas entran solas al manifiesto en preparación de su ruta. Se cierran, el encargado autoriza la salida y después se registra el despacho."
-        actions={can("MANIFESTS_MANAGE") && <ButtonLink href="/manifiestos/nuevo" icon={<Plus className="size-4" />}>Nuevo manifiesto</ButtonLink>} />
-      <Card className="mb-4 grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
+        actions={<>
+          {can("GUIDES_CREATE") && <ButtonLink href="/guias/importar" variant="outline" icon={<ClipboardList className="size-4" />}>En preparación desde archivo</ButtonLink>}
+          {can("MANIFESTS_MANAGE") && <ButtonLink href="/manifiestos/nuevo" icon={<Plus className="size-4" />}>Nuevo manifiesto</ButtonLink>}
+        </>} />
+      <Card className="mb-4 grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-6">
         <Select value={status} onChange={(e) => { setStatus(e.target.value as ManifestStatus); setPage(1); }} aria-label="Estado">
           <option value="">Estado (todos)</option><option value="BORRADOR">En preparación</option><option value="CERRADO">Cerrado</option><option value="DESPACHADO">Despachado</option>
         </Select>
@@ -44,8 +51,16 @@ export function ManifestsList() {
           <option value="">Ruta (todas)</option>
           {routes.data?.map((r) => <option key={r.id} value={r.id}>{r.code} · {r.name}</option>)}
         </Select>
-        <Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label="Desde" title="Desde" />
-        <Input type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="Hasta" title="Hasta" />
+        <Select value={senderId} onChange={(e) => { setSenderId(e.target.value); setPage(1); }} aria-label="Remitente">
+          <option value="">Remitente (todos)</option>
+          {senders.data?.content.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </Select>
+        <Select value={creatorId} onChange={(e) => { setCreatorId(e.target.value); setPage(1); }} aria-label="Usuario que elaboró">
+          <option value="">Elaboró (todos)</option>
+          {creators.data?.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+        </Select>
+        <Input type="date" value={from} onChange={(e) => { setFrom(e.target.value); setPage(1); }} aria-label="Desde" title="Desde" />
+        <Input type="date" value={to} onChange={(e) => { setTo(e.target.value); setPage(1); }} aria-label="Hasta" title="Hasta" />
       </Card>
       <Card>
         <QueryState loading={q.isLoading} error={q.error} onRetry={() => q.refetch()}>
@@ -150,7 +165,7 @@ export function ManifestBuilder({ existing }: { existing?: Manifest }) {
   );
 }
 
-type DialogKind = "close" | "authorize" | "dispatch" | "reopen" | "delete" | null;
+type DialogKind = "close" | "confirm" | "authorize" | "dispatch" | "reopen" | "delete" | "discard" | null;
 
 export function ManifestDetail({ id }: { id: number }) {
   const q = useManifest(id);
@@ -173,23 +188,27 @@ export function ManifestDetail({ id }: { id: number }) {
     mutationFn: async (kind: Exclude<DialogKind, null>) => {
       const m = q.data!;
       if (kind === "close") return api.post<Manifest>(`/manifests/${m.id}/close`, undefined, { version: m.version });
+      if (kind === "confirm") return api.post<Manifest>(`/manifests/${m.id}/guides/confirm`, undefined, { version: m.version });
       if (kind === "reopen") return api.post<Manifest>(`/manifests/${m.id}/reopen`, { reason, version: m.version });
       if (kind === "authorize") return api.post<Manifest>(`/manifests/${m.id}/authorize`, { notes: authNotes || undefined, version: m.version });
       if (kind === "delete") { await api.del(`/manifests/${m.id}`, { version: m.version }); return null; }
+      if (kind === "discard") return api.post<Manifest>(`/manifests/${m.id}/provisional/discard`, { reason: reason.trim() || undefined, version: m.version });
       return api.post<Manifest>(`/manifests/${m.id}/dispatch`, { courierId: courierId ? Number(courierId) : undefined, vehicle, notes, version: m.version });
     },
     onSuccess: async (m, kind) => {
       await invalidate();
       setDialog(null);
       if (kind === "delete") { toast.success("Manifiesto eliminado"); router.push("/manifiestos"); return; }
-      toast.success(kind === "dispatch" ? `Salida registrada: ${m?.dispatch?.guideCount ?? 0} guías en tránsito` : kind === "close" ? "Manifiesto cerrado: pendiente de autorización de salida"
+      if (kind === "discard") { toast.success("Guías provisionales canceladas", "No se usó ningún folio: los números siguen disponibles."); return; }
+      if (kind === "confirm") { toast.success("Guías confirmadas con folio", "El manifiesto sigue en preparación: falta revisarlo y cerrarlo."); return; }
+      toast.success(kind === "dispatch" ? `Salida registrada: ${m?.dispatch?.guideCount ?? 0} guías en tránsito` : kind === "close" ? "Manifiesto cerrado, pendiente de autorización de salida"
         : kind === "authorize" ? "Salida autorizada" : "Manifiesto reabierto");
     },
     onError: (e) => setError(errorMessage(e)),
   });
 
   const travelMut = useMutation({
-    mutationFn: () => api.post<Manifest>(`/manifests/${q.data!.id}/guides/${travel!.guide.id}/travel`, { travels: travel!.travels, reason: travel!.reason || undefined }),
+    mutationFn: () => api.post<Manifest>(`/manifests/${q.data!.id}/guides/${travel!.guide.id}/travel`, { travels: travel!.travels, reason: travel!.reason || undefined, version: q.data!.version }),
     onSuccess: async () => { await invalidate(); toast.success(travel!.travels ? "La guía viaja" : "Marcada como «No viaja»"); setTravel(null); },
     onError: (e) => setError(errorMessage(e)),
   });
@@ -210,6 +229,7 @@ export function ManifestDetail({ id }: { id: number }) {
         const a = new Set(m.allowedActions);
         const entry = (gid: number) => m.entries.find((e) => e.guideId === gid && e.active);
         const r = m.review;
+        const provisional = m.entries.filter((e) => e.active && e.provisional);
         return (
           <>
             <Link href="/manifiestos" className="mb-3 inline-flex items-center gap-1 text-sm font-semibold text-muted hover:text-brand-600"><ArrowLeft className="size-4" /> Manifiestos</Link>
@@ -223,7 +243,9 @@ export function ManifestDetail({ id }: { id: number }) {
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
+                {a.has("ADD_GUIDE") && <ButtonLink href={`/guias/nueva?manifiesto=${m.id}`} variant="outline" icon={<FilePlus2 className="size-4" />}>Agregar guía manual</ButtonLink>}
                 {a.has("EDIT") && <Button variant="outline" onClick={() => setEditing(true)}>Editar guías</Button>}
+                {a.has("CONFIRM_GUIDES") && <Button icon={<CircleCheck className="size-4" />} onClick={() => { setError(null); setDialog("confirm"); }}>Confirmar guías</Button>}
                 {a.has("CLOSE") && <Button icon={<Lock className="size-4" />} onClick={() => { setError(null); setDialog("close"); }}>Revisar y cerrar</Button>}
                 {a.has("AUTHORIZE") && <Button icon={<ShieldCheck className="size-4" />} onClick={() => { setError(null); setDialog("authorize"); }}>Autorizar salida</Button>}
                 {a.has("DISPATCH") && <Button icon={<Truck className="size-4" />} onClick={() => { setError(null); setDialog("dispatch"); }}>Registrar despacho</Button>}
@@ -231,9 +253,19 @@ export function ManifestDetail({ id }: { id: number }) {
                 <Button variant="outline" icon={<Eye className="size-4" />} onClick={() => pdf("preview")}>Vista previa</Button>
                 <Button variant="outline" icon={<Printer className="size-4" />} onClick={() => pdf("print")}>Imprimir</Button>
                 <Button variant="outline" icon={<Download className="size-4" />} onClick={() => pdf("download")}>PDF</Button>
+                {a.has("DISCARD_PROVISIONAL") && <Button variant="ghost" className="text-red-600" icon={<XCircle className="size-4" />} onClick={() => { setError(null); setReason(""); setDialog("discard"); }}>Cancelar provisionales</Button>}
                 {a.has("DELETE") && <Button variant="ghost" className="text-red-600" icon={<Trash2 className="size-4" />} onClick={() => setDialog("delete")}>Eliminar</Button>}
               </div>
             </div>
+
+            {provisional.length > 0 && (
+              <Card className="mb-5 border-accent-200 bg-accent-50 p-4 text-sm text-accent-700">
+                <b>{provisional.length} guía(s) provisionales, todavía sin folio.</b> Reciben su folio con <b>«Confirmar guías»</b> o, si no se hace antes, al cerrar el manifiesto; seguidos y en el orden de la lista
+                {provisional[0]?.estimatedFolio && provisional[provisional.length - 1]?.estimatedFolio
+                  ? <> (hoy serían del <span className="font-mono font-semibold">{printedFolio(provisional[0].estimatedFolio)}</span> al <span className="font-mono font-semibold">{printedFolio(provisional[provisional.length - 1].estimatedFolio!)}</span>)</> : null}.
+                {" "}Si se cancelan, no se pierde ningún número. Los pedidos extemporáneos se agregan con «Agregar guía manual» y quedan al final, en el mismo consecutivo.
+              </Card>
+            )}
 
             <ManifestReviewPanel m={m} />
 
@@ -243,7 +275,7 @@ export function ManifestDetail({ id }: { id: number }) {
               <InfoRow label="Turno">{m.shift?.name ?? "—"}</InfoRow>
               <InfoRow label="Remitente">{m.sender?.name ?? "Varios"}</InfoRow>
               <InfoRow label="Elaboró">{m.createdBy.name}</InfoRow>
-              <InfoRow label="Cerró (confirmó)">{m.closedAt ? `${m.closedBy?.name ?? ""} · ${fmtDateTime(m.closedAt)}` : "—"}</InfoRow>
+              <InfoRow label="Cerró">{m.closedAt ? `${m.closedBy?.name ?? ""} · ${fmtDateTime(m.closedAt)}` : "—"}</InfoRow>
               <InfoRow label="Autorizó salida">{m.authorization ? `${m.authorization.authorizedBy?.name ?? ""} · ${fmtDateTime(m.authorization.authorizedAt)}` : "Pendiente"}</InfoRow>
               <InfoRow label="Despacho">{m.dispatch ? `${m.dispatch.dispatchedBy?.name ?? ""} · ${fmtDateTime(m.dispatch.dispatchedAt)}${m.dispatch.vehicle ? ` · ${m.dispatch.vehicle}` : ""}` : "Pendiente"}</InfoRow>
               {m.authorization?.notes && <div className="sm:col-span-4"><InfoRow label="Observaciones de la autorización">{m.authorization.notes}</InfoRow></div>}
@@ -256,8 +288,11 @@ export function ManifestDetail({ id }: { id: number }) {
                   const e = entry(g.id);
                   return (
                     <tr key={g.id} className="hover:bg-canvas">
-                      <td className="px-4 py-3 font-mono font-semibold text-brand-700"><Link href={`/guias/${g.id}`}>{g.folio ? printedFolio(g.folio) : g.reference}</Link></td>
-                      <td className="px-4 py-3"><GuideStatusBadge status={g.status} size="sm" /></td>
+                      <td className="px-4 py-3 font-mono font-semibold text-brand-700">
+                        <Link href={`/guias/${g.id}`}>{g.folio ? printedFolio(g.folio) : e?.provisional ? "Provisional" : g.reference}</Link>
+                        {!g.folio && e?.estimatedFolio && <span className="block text-[11px] font-normal text-subtle" title="Folio que tomaría si el manifiesto se cerrara ahora">≈ {printedFolio(e.estimatedFolio)}</span>}
+                      </td>
+                      <td className="px-4 py-3">{e?.provisional ? <Badge tone="orange" size="sm">Provisional</Badge> : <GuideStatusBadge status={g.status} size="sm" />}</td>
                       <td className="px-4 py-3">{g.recipientName}</td>
                       <td className="px-4 py-3 font-mono">{g.subRoute ?? "—"}</td>
                       <td className="px-4 py-3">{e?.orders ?? 0}</td>
@@ -295,9 +330,15 @@ export function ManifestDetail({ id }: { id: number }) {
               </Card>
             )}
 
-            {/* Cerrar = confirmar el manifiesto tras revisar totales */}
+            <Modal open={dialog === "confirm"} onClose={() => setDialog(null)} size="lg" icon={<CircleCheck className="size-5 text-brand-600" />} title="Confirmar guías"
+              description={`Las ${provisional.length} guías provisionales reciben su folio definitivo, en el orden de la lista. El manifiesto NO se cierra ni se despacha. Un folio asignado no se reutiliza.`}
+              footer={<><Button variant="outline" onClick={() => setDialog(null)} autoFocus>Cancelar</Button><Button loading={act.isPending} disabled={act.isPending} icon={<CircleCheck className="size-4" />} onClick={() => act.mutate("confirm")}>Confirmar {provisional.length} guías</Button></>}>
+              <ManifestReviewPanel m={m} compact />
+              <div className="mt-3"><InlineError message={error} /></div>
+            </Modal>
+            {/* Cerrar = revisar totales y terminar la preparación */}
             <Modal open={dialog === "close"} onClose={() => setDialog(null)} size="lg" icon={<ClipboardCheck className="size-5 text-brand-600" />} title="Revisar y cerrar el manifiesto"
-              description="Compara las cantidades. Al cerrar, las guías que viajan quedan «Listas para salida». Cerrar NO registra la salida: el encargado la autoriza después."
+              description={`Compara las cantidades. Al cerrar, las guías que viajan quedan «Listas para salida»${provisional.length ? ` y las ${provisional.length} provisionales reciben su folio, seguidos y en el orden de la lista` : ""}. Cerrar NO registra la salida: el encargado la autoriza después.`}
               footer={<><Button variant="outline" onClick={() => setDialog(null)} autoFocus>Cancelar</Button><Button loading={act.isPending} disabled={r.travelling === 0} icon={<Lock className="size-4" />} onClick={() => act.mutate("close")}>Cerrar manifiesto</Button></>}>
               <ManifestReviewPanel m={m} compact />
               <div className="mt-3"><InlineError message={error} /></div>
@@ -310,7 +351,13 @@ export function ManifestDetail({ id }: { id: number }) {
               <div className="mt-3"><InlineError message={error} /></div>
             </Modal>
             <ConfirmDialog open={dialog === "delete"} onClose={() => setDialog(null)} onConfirm={() => act.mutate("delete")}
-              title="¿Eliminar el manifiesto en preparación?" description="Las guías vuelven a estar disponibles para otro manifiesto." confirmLabel="Eliminar" />
+              title="¿Eliminar el manifiesto en preparación?" description={`Las guías confirmadas vuelven a estar disponibles para otro manifiesto.${provisional.length ? ` Las ${provisional.length} provisionales (sin folio) se cancelan; no se pierde ningún número.` : ""}`} confirmLabel="Eliminar" />
+            <Modal open={dialog === "discard"} onClose={() => setDialog(null)} size="sm" title="Cancelar guías provisionales"
+              description={`Las ${provisional.length} guías sin folio salen del manifiesto y se cancelan. Como nunca tomaron folio, los números los usarán las siguientes guías. Las que ya tienen folio no cambian.`}
+              footer={<><Button variant="outline" onClick={() => setDialog(null)} autoFocus>Volver</Button><Button variant="danger" loading={act.isPending} icon={<XCircle className="size-4" />} onClick={() => act.mutate("discard")}>Cancelar provisionales</Button></>}>
+              <Field label="Motivo (opcional)"><Textarea rows={2} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Ej. se canceló la carga" /></Field>
+              <div className="mt-3"><InlineError message={error} /></div>
+            </Modal>
             <Modal open={dialog === "dispatch"} onClose={() => setDialog(null)} title="Registrar despacho" description={`${r.travelling} guías pasarán a «En tránsito». ${r.notTravelling ? `${r.notTravelling} que no viajan se quedan y pasan al siguiente manifiesto de la ruta.` : ""}`}
               footer={<><Button variant="outline" onClick={() => setDialog(null)} autoFocus>Cancelar</Button><Button loading={act.isPending} icon={<Truck className="size-4" />} onClick={() => act.mutate("dispatch")}>Registrar salida</Button></>}>
               <div className="space-y-4">
@@ -357,6 +404,9 @@ function ManifestReviewPanel({ m, compact = false }: { m: Manifest; compact?: bo
           <div key={l} className="rounded-xl bg-canvas px-3 py-2"><p className="text-[11px] font-bold uppercase tracking-wider text-subtle">{l}</p><p className="text-xl font-bold text-ink">{v}</p></div>
         ))}
       </div>
+      {r.excel.guides > 0 && (
+        <p className="mt-3 text-sm text-ink-soft"><b>Del archivo:</b> {r.excel.guides} guías, {r.excel.orders} pedidos, {r.excel.pieces} piezas · <b>Capturadas a mano:</b> {r.manual.guides} guías, {r.manual.orders} pedidos, {r.manual.pieces} piezas</p>
+      )}
       {r.piecesByType.length > 0 && <p className="mt-3 text-sm text-ink-soft"><b>Bultos por tipo:</b> {r.piecesByType.map((t) => `${t.quantity} ${t.type}`).join(" · ")}</p>}
       {r.batches.length > 0 && (
         <div className="mt-3 overflow-x-auto">

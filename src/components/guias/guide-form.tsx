@@ -7,7 +7,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ChevronDown, CircleCheck, ClipboardCheck, FilePlus2, PackagePlus, Route, Save, Search, Trash2, UserPlus, UserRound, X,
 } from "lucide-react";
-import { InlineError } from "@/components/app/common";
+import { InlineError, QueryState } from "@/components/app/common";
 import { RecipientEditor } from "@/components/destinatarios/recipient-editor";
 import { GuidePrintButtons } from "@/components/guias/guide-print";
 import { Badge } from "@/components/ui/badge";
@@ -18,7 +18,7 @@ import { Card } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import { ApiError, api, errorMessage } from "@/lib/api/client";
 import {
-  useConcepts, useGuideServices, useInvalidateOperation, useRecipients, useSenders, useShifts, useShippingRoutes,
+  useConcepts, useGuideServices, useInvalidateOperation, useManifest, useRecipients, useSenders, useShifts, useShippingRoutes,
 } from "@/lib/api/hooks";
 import type { Address, DuplicateMatch, Guide, GuideRequest, Recipient } from "@/lib/api/types";
 import { joinAddress, printedFolio, todayKey, uuid } from "@/lib/format";
@@ -63,7 +63,23 @@ export function cartFromDraft(draft?: Guide): CartLine[] {
  * Captura de guías: cliente → pedido(s) → carrito de bultos → revisión → confirmación explícita.
  * Enter NUNCA confirma: el folio sólo se genera con el botón «Confirmar y generar folio» de la pantalla de revisión.
  */
-export function GuideForm({ draft }: { draft?: Guide }) {
+/** Manifiesto en preparación al que se agrega una guía extemporánea (provisional, toma folio al cerrarlo). */
+export interface ManifestTargetInfo { id: number; number: string; route?: string; senderId?: number }
+
+/** Guía extemporánea: se agrega al final del manifiesto en preparación, en su mismo consecutivo. */
+export function GuideFormForManifest({ manifestId }: { manifestId: number }) {
+  const q = useManifest(manifestId);
+  const m = q.data;
+  return (
+    <QueryState loading={q.isLoading} error={q.error} onRetry={() => q.refetch()}>
+      {m && (m.status !== "BORRADOR"
+        ? <Card className="p-6 text-sm text-ink-soft">El manifiesto <b>{m.number}</b> ya no está en preparación: no se le pueden agregar guías. <Link href={`/manifiestos/${m.id}`} className="font-semibold text-brand-700">Volver al manifiesto</Link></Card>
+        : <GuideForm toManifest={{ id: m.id, number: m.number, route: m.shippingRoute?.name, senderId: m.sender?.id }} />)}
+    </QueryState>
+  );
+}
+
+export function GuideForm({ draft, toManifest }: { draft?: Guide; toManifest?: ManifestTargetInfo }) {
   const { me, can } = useSession();
   const router = useRouter();
   const toast = useToast();
@@ -78,7 +94,7 @@ export function GuideForm({ draft }: { draft?: Guide }) {
   const canConfirm = can("GUIDES_CONFIRM");
   const canReroute = can("ROUTES_REASSIGN");
 
-  const [chosenSender, setSenderId] = useState<number | undefined>(draft?.senderId);
+  const [chosenSender, setSenderId] = useState<number | undefined>(draft?.senderId ?? toManifest?.senderId);
   const [chosenShift, setShiftId] = useState<string | null>(draft ? (draft.shift ? String(draft.shift.id) : "") : null);
   const [requestId, setRequestId] = useState(uuid);
   const draftRecipient = useQuery({
@@ -160,6 +176,11 @@ export function GuideForm({ draft }: { draft?: Guide }) {
       if (senderId && pickSender) localStorage.setItem(SENDER_KEY, String(senderId));
       await invalidate();
       setReviewing(false);
+      if (toManifest) {
+        toast.success(`Guía agregada al manifiesto ${toManifest.number}`, "Quedó provisional al final de la lista: toma su folio al confirmar las guías o cerrar el manifiesto, en el mismo consecutivo.");
+        router.push(`/manifiestos/${toManifest.id}`);
+        return;
+      }
       toast.success(g.folio ? `Guía ${printedFolio(g.folio)} confirmada` : "Borrador guardado",
         g.folio ? (g.manifest ? `Agregada al manifiesto ${g.manifest.number}.` : "El folio quedó asignado.") : "Puedes confirmarlo después.");
       if (draft) router.push(`/guias/${g.id}`);
@@ -188,8 +209,9 @@ export function GuideForm({ draft }: { draft?: Guide }) {
       recipientId: mode === "search" ? recipient?.id : undefined,
       newRecipient: mode === "new" ? { firstName: rcpt.firstName, lastName: rcpt.lastName, phone: rcpt.phone, email: rcpt.email, address, saveToCatalog: false, allowProbableDuplicate: allowProbable } : undefined,
       cdReference: cd || undefined, orderReference: order.trim() || undefined, subRoute: subRoute || undefined, notes,
-      shippingRouteId: routeOverride ? routeOverride.id : undefined,
-      routeChangeReason: routeChanged ? routeOverride?.reason : undefined,
+      shippingRouteId: !toManifest && routeOverride ? routeOverride.id : undefined,
+      routeChangeReason: !toManifest && routeChanged ? routeOverride?.reason : undefined,
+      manifestId: toManifest?.id,
       shipping: {
         originCode: originCode || undefined, destinationCode: destination || undefined,
         dimensions: dimsNA ? undefined : dimensions || undefined, dimensionsNotApplicable: dimsNA, weightNotApplicable: weightNA,
@@ -223,7 +245,7 @@ export function GuideForm({ draft }: { draft?: Guide }) {
     if (originCode && originCode.length < 2) e.origin = "2 a 5 letras.";
     if (destination && destination.length < 2) e.destination = "2 a 5 letras.";
     if (confirm && !destination) e.destination = "Necesaria para confirmar.";
-    if (routeChanged && !routeOverride?.reason.trim()) e.route = "Indica el motivo del cambio de ruta.";
+    if (!toManifest && routeChanged && !routeOverride?.reason.trim()) e.route = "Indica el motivo del cambio de ruta.";
     setErrors(e);
     if (e.origin || e.destination) setMoreOpen(true);
     return Object.keys(e).length === 0;
@@ -409,6 +431,12 @@ export function GuideForm({ draft }: { draft?: Guide }) {
         </Card>
 
         {/* Ruta de embarque */}
+        {toManifest ? (
+          <Card className="space-y-1 border-accent-200 bg-accent-50 p-5 sm:p-6">
+            <p className="flex items-center gap-2 text-base font-bold text-ink"><Route className="size-5 text-brand-600" /> Manifiesto {toManifest.number}{toManifest.route ? ` · ruta ${toManifest.route}` : ""}</p>
+            <p className="text-[13px] text-accent-700">Pedido extemporáneo: la guía se agrega <b>al final</b> del manifiesto en preparación, como provisional. Toma su folio al cerrar el manifiesto, en el mismo consecutivo que las demás.</p>
+          </Card>
+        ) : (
         <Card className="space-y-3 p-5 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -441,6 +469,7 @@ export function GuideForm({ draft }: { draft?: Guide }) {
           ) : null}
           {routeChanged && routeOverride?.reason && <p className="rounded-xl bg-accent-50 px-3 py-2 text-[13px] text-accent-700">Motivo del cambio: {routeOverride.reason}</p>}
         </Card>
+        )}
 
         {/* Más datos */}
         <Card className="p-0">
@@ -514,29 +543,41 @@ export function GuideForm({ draft }: { draft?: Guide }) {
             <p className="text-sm text-muted">{pieces === 1 ? "pieza" : "piezas"} · {cart.length} {cart.length === 1 ? "tipo de bulto" : "tipos de bulto"} · {orders.length} {orders.length === 1 ? "pedido" : "pedidos"}</p>
           </div>
           <InlineError message={serverError} />
-          {canConfirm && (
-            <Button size="lg" className="w-full" icon={<ClipboardCheck className="size-5" />} onClick={openReview} disabled={mutation.isPending}>
-              Revisar y confirmar
-            </Button>
+          {toManifest ? (
+            <>
+              <Button size="lg" className="w-full" icon={<ClipboardCheck className="size-5" />} onClick={openReview} disabled={mutation.isPending}>
+                Revisar y agregar al manifiesto
+              </Button>
+              <Link href={`/manifiestos/${toManifest.id}`} className="block text-center text-sm font-semibold text-brand-600">Volver al manifiesto</Link>
+            </>
+          ) : (
+            <>
+              {canConfirm && (
+                <Button size="lg" className="w-full" icon={<ClipboardCheck className="size-5" />} onClick={openReview} disabled={mutation.isPending}>
+                  Revisar y confirmar
+                </Button>
+              )}
+              <Button variant={canConfirm ? "outline" : "primary"} size="lg" className="w-full" loading={mutation.isPending && mutation.variables?.confirm === false}
+                icon={<Save className="size-5" />} onClick={saveDraft}>
+                Guardar borrador
+              </Button>
+              {!canConfirm && <p className="text-[13px] text-muted">Tu usuario no confirma guías: el administrador las revisará y confirmará.</p>}
+              <p className="text-[12px] text-subtle">La tecla Enter no confirma: el folio sólo se genera desde la pantalla de revisión.</p>
+            </>
           )}
-          <Button variant={canConfirm ? "outline" : "primary"} size="lg" className="w-full" loading={mutation.isPending && mutation.variables?.confirm === false}
-            icon={<Save className="size-5" />} onClick={saveDraft}>
-            Guardar borrador
-          </Button>
-          {!canConfirm && <p className="text-[13px] text-muted">Tu usuario no confirma guías: el administrador las revisará y confirmará.</p>}
-          <p className="text-[12px] text-subtle">La tecla Enter no confirma: el folio sólo se genera desde la pantalla de revisión.</p>
           {draft && <Link href={`/guias/${draft.id}`} className="block text-center text-sm font-semibold text-brand-600">Cancelar edición</Link>}
         </Card>
       </div>
 
       {/* Revisión final antes de generar el folio */}
       <Modal open={reviewing} onClose={() => !mutation.isPending && setReviewing(false)} size="lg" icon={<ClipboardCheck className="size-5 text-brand-600" />}
-        title="Revisa la guía antes de confirmar" description="Verifica cliente, pedidos, bultos y piezas. Al confirmar se genera el folio definitivo."
+        title={toManifest ? `Revisa la guía antes de agregarla a ${toManifest.number}` : "Revisa la guía antes de confirmar"}
+        description={toManifest ? "Verifica cliente, pedidos, bultos y piezas. Queda provisional al final del manifiesto; el folio se asigna al cerrarlo." : "Verifica cliente, pedidos, bultos y piezas. Al confirmar se genera el folio definitivo."}
         footer={
           <>
             <Button variant="outline" onClick={() => setReviewing(false)} disabled={mutation.isPending} autoFocus>Volver a editar</Button>
             <Button icon={<CircleCheck className="size-4" />} loading={mutation.isPending} disabled={!verified || mutation.isPending} onClick={confirmFromReview}>
-              Confirmar y generar folio
+              {toManifest ? "Agregar al manifiesto" : "Confirmar y generar folio"}
             </Button>
           </>
         }>
@@ -595,8 +636,10 @@ function ReviewItem({ label, children }: { label: string; children: React.ReactN
 }
 
 /** Carrito de bultos: varios tipos en una misma guía; agregar, editar o quitar renglones antes de confirmar. */
-export function PackageCart({ cart, packTypes, weightNA, error, qtyRefs, onAdd, onUpdate, onRemove, pieces }: {
+export function PackageCart({ cart, packTypes, weightNA, error, qtyRefs, onAdd, onUpdate, onRemove, pieces, noDetail = false }: {
   cart: CartLine[]; packTypes: string[]; weightNA: boolean; error?: string; pieces: number;
+  /** Oculta la descripción por renglón (la preparación de manifiestos sólo guarda tipo y cantidad). */
+  noDetail?: boolean;
   qtyRefs: React.RefObject<Record<string, HTMLInputElement | null>>;
   onAdd: (type: string) => void; onUpdate: (key: string, patch: Partial<CartLine>) => void; onRemove: (key: string) => void;
 }) {
@@ -622,9 +665,9 @@ export function PackageCart({ cart, packTypes, weightNA, error, qtyRefs, onAdd, 
         <p className="mt-3 rounded-2xl border border-dashed border-line px-4 py-5 text-center text-sm text-muted">Aún no hay bultos. Toca un tipo para agregarlo.</p>
       ) : (
         <div className="mt-3 overflow-x-auto rounded-2xl border border-line">
-          <table className="w-full min-w-[560px] text-left text-sm">
+          <table className={cn("w-full text-left text-sm", !noDetail && "min-w-[560px]")}>
             <thead className="bg-canvas text-[12px] font-bold uppercase tracking-wide text-muted">
-              <tr><th className="px-3 py-2">Tipo</th><th className="px-3 py-2 w-28">Cantidad</th><th className="px-3 py-2">Descripción (opcional)</th>{!weightNA && <th className="px-3 py-2 w-28">Peso kg</th>}<th className="w-10" /></tr>
+              <tr><th className="px-3 py-2">Tipo</th><th className="px-3 py-2 w-28">Cantidad</th>{!noDetail && <th className="px-3 py-2">Descripción (opcional)</th>}{!weightNA && <th className="px-3 py-2 w-28">Peso kg</th>}<th className="w-10" /></tr>
             </thead>
             <tbody className="divide-y divide-line-soft">
               {cart.map((l) => (
@@ -638,7 +681,7 @@ export function PackageCart({ cart, packTypes, weightNA, error, qtyRefs, onAdd, 
                     <Input ref={(el) => { qtyRefs.current[l.key] = el; }} inputMode="numeric" value={l.qty} placeholder="—" aria-label={`Cantidad de ${l.type}`}
                       className="h-9 text-center text-base font-bold" onChange={(e) => onUpdate(l.key, { qty: e.target.value.replace(/\D/g, "").slice(0, 4) })} />
                   </td>
-                  <td className="px-3 py-2"><Input className="h-9" value={l.detail} maxLength={300} aria-label="Descripción" onChange={(e) => onUpdate(l.key, { detail: e.target.value })} /></td>
+                  {!noDetail && <td className="px-3 py-2"><Input className="h-9" value={l.detail} maxLength={300} aria-label="Descripción" onChange={(e) => onUpdate(l.key, { detail: e.target.value })} /></td>}
                   {!weightNA && (
                     <td className="px-3 py-2"><Input className="h-9" inputMode="decimal" value={l.weight} aria-label="Peso en kg" onChange={(e) => onUpdate(l.key, { weight: e.target.value.replace(/[^\d.]/g, "") })} /></td>
                   )}
@@ -649,7 +692,7 @@ export function PackageCart({ cart, packTypes, weightNA, error, qtyRefs, onAdd, 
               ))}
             </tbody>
             <tfoot>
-              <tr className="border-t-2 border-line bg-canvas/60"><td className="px-3 py-2 font-bold">Total</td><td className="px-3 py-2 text-center text-base font-bold text-brand-700">{pieces}</td><td className="px-3 py-2 text-muted" colSpan={weightNA ? 2 : 3}>{piecesLabel(pieces)} en esta guía</td></tr>
+              <tr className="border-t-2 border-line bg-canvas/60"><td className="px-3 py-2 font-bold">Total</td><td className="px-3 py-2 text-center text-base font-bold text-brand-700">{pieces}</td><td className="px-3 py-2 text-muted" colSpan={(weightNA ? 2 : 3) - (noDetail ? 1 : 0)}>{piecesLabel(pieces)} en esta guía</td></tr>
             </tfoot>
           </table>
         </div>
@@ -676,7 +719,7 @@ function OneTimeRecipient({ rcpt, setRcpt, errors }: { rcpt: NewRcpt; setRcpt: (
   );
 }
 
-function RecipientSearch({ senderId, onSelect, onAdd, canAdd, error, inputRef }: {
+export function RecipientSearch({ senderId, onSelect, onAdd, canAdd, error, inputRef }: {
   senderId?: number; onSelect: (r: Recipient) => void; onAdd: (text: string) => void; canAdd: boolean; error?: string;
   inputRef: React.RefObject<HTMLInputElement | null>;
 }) {

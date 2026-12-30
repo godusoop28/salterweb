@@ -3,10 +3,11 @@
 import { useState } from "react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
-  CircleCheck, ClipboardCheck, Download, FilePen, Hourglass, PackageCheck, Truck, TriangleAlert, Warehouse, FileText, Sheet,
+  CircleCheck, ClipboardCheck, Download, FilePen, Hourglass, PackageCheck, Printer, Truck, TriangleAlert, Warehouse, FileText, Sheet,
 } from "lucide-react";
 import { QueryState, Table } from "@/components/app/common";
 import { GUIDE_STATUS, GUIDE_STATUS_ORDER } from "@/components/app/status";
+import { printPdf } from "@/components/guias/guide-print";
 import { Button } from "@/components/ui/button";
 import { CHART_COLORS, ChartCard } from "@/components/ui/chart-card";
 import { Input, Select } from "@/components/ui/form";
@@ -38,6 +39,8 @@ export function ReportsView({ mode }: { mode: "dashboard" | "reports" }) {
   const [routeId, setRouteId] = useState("");
   const [folio, setFolio] = useState("");
   const [manifestId, setManifestId] = useState("");
+  const [branch, setBranch] = useState("");
+  const dBranch = useDebounced(branch.trim());
   const dClient = useDebounced(client.trim());
   const dSub = useDebounced(subRoute.trim());
   const dFolio = useDebounced(folio.trim());
@@ -47,12 +50,17 @@ export function ReportsView({ mode }: { mode: "dashboard" | "reports" }) {
   const shifts = useShifts();
   const couriers = useCouriers(undefined, general && can("COURIERS_VIEW", "ASSIGNMENTS_MANAGE", "COURIERS_MANAGE"));
   const params = { from, to, senderId: senderId || undefined, shiftId: shiftId || undefined, courierId: courierId || undefined, status: status || undefined, destination: dDestination || undefined,
-    client: dClient || undefined, subRoute: dSub || undefined, shippingRouteId: routeId || undefined, folio: dFolio || undefined, manifestId: manifestId || undefined };
+    client: dClient || undefined, branch: dBranch || undefined, subRoute: dSub || undefined, shippingRouteId: routeId || undefined, folio: dFolio || undefined, manifestId: manifestId || undefined };
   const q = useReportSummary(params);
   const s = q.data;
 
   const exportAs = (format: "csv" | "xlsx" | "pdf") =>
     downloadFile("/reports/guides/export", `reporte-guias-${from}_${to}.${format}`, { ...params, format }).catch((e) => toast.error("No se pudo exportar", errorMessage(e)));
+
+  const print = () => {
+    const query = Object.fromEntries(Object.entries({ ...params, format: "pdf" }).filter((x): x is [string, string] => !!x[1]));
+    printPdf("/reports/guides/export", query).catch((e) => toast.error("No se pudo imprimir", errorMessage(e)));
+  };
 
   return (
     <>
@@ -62,6 +70,7 @@ export function ReportsView({ mode }: { mode: "dashboard" | "reports" }) {
           <Button variant="outline" icon={<Download className="size-4" />} onClick={() => exportAs("csv")}>CSV</Button>
           <Button variant="outline" icon={<Sheet className="size-4" />} onClick={() => exportAs("xlsx")}>Excel</Button>
           <Button variant="outline" icon={<FileText className="size-4" />} onClick={() => exportAs("pdf")}>PDF</Button>
+          <Button variant="outline" icon={<Printer className="size-4" />} onClick={() => print()}>Imprimir</Button>
         </>} />
       <Card className="mb-5 grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
         <Input type="date" value={from} max={to} onChange={(e) => setFrom(e.target.value)} aria-label="Desde" />
@@ -76,6 +85,7 @@ export function ReportsView({ mode }: { mode: "dashboard" | "reports" }) {
         {couriers.data && <Select value={courierId} onChange={(e) => setCourierId(e.target.value)} aria-label="Repartidor"><option value="">Repartidor (todos)</option>{couriers.data.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</Select>}
         <Input placeholder="Destino (ciudad/estado/plaza)" value={destination} onChange={(e) => setDestination(e.target.value)} aria-label="Destino" />
         <Input placeholder="Cliente" value={client} onChange={(e) => setClient(e.target.value)} aria-label="Cliente" />
+        <Input placeholder="Sucursal (calle, colonia, ciudad o C.P.)" value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Sucursal" />
         <Select value={routeId} onChange={(e) => setRouteId(e.target.value)} aria-label="Ruta de embarque"><option value="">Ruta (todas)</option>{routes.data?.map((r) => <option key={r.id} value={r.id}>{r.code} · {r.name}</option>)}</Select>
         <Input placeholder="Subruta (ej. CVA-01)" value={subRoute} className="uppercase" onChange={(e) => setSubRoute(e.target.value)} aria-label="Subruta" />
         {manifests.data && <Select value={manifestId} onChange={(e) => setManifestId(e.target.value)} aria-label="Manifiesto"><option value="">Manifiesto (todos)</option>{manifests.data.content.map((m) => <option key={m.id} value={m.id}>{m.number}{m.shippingRoute ? ` · ${m.shippingRoute.name}` : ""}</option>)}</Select>}
@@ -134,17 +144,17 @@ export function ReportsView({ mode }: { mode: "dashboard" | "reports" }) {
                 <Card className="lg:col-span-2">
                   <div className="grid gap-0 md:grid-cols-2">
                     <div className="p-5 md:col-span-2"><h3 className="mb-1 font-bold text-ink">Productividad por operador</h3>
-                      <p className="mb-3 text-[13px] text-muted">Guías asignadas y transportadas; de las entregadas en el periodo: guías, pedidos y piezas.</p>
-                      <Table className="[&_table]:min-w-0" head={["Operador", "Guías asignadas", "Transportadas", "Entregadas", "Pedidos entregados", "Piezas entregadas"]}>
-                        {s.byCourier.map((c) => <tr key={c.courier_id}><td className="px-4 py-2">{c.courier}</td><td className="px-4 py-2">{c.guides_assigned}</td><td className="px-4 py-2">{c.guides_transported}</td><td className="px-4 py-2">{c.delivered}</td><td className="px-4 py-2">{c.orders_delivered}</td><td className="px-4 py-2">{c.pieces_delivered}</td></tr>)}
+                      <p className="mb-3 text-[13px] text-muted">Transportado: guías del operador que ya salieron a tránsito, asignadas o entregadas en el periodo. Entregado: entrega final confirmada en el periodo.</p>
+                      <Table className="[&_table]:min-w-0" head={["Operador", "Guías asignadas", "Guías transportadas", "Pedidos transportados", "Piezas transportadas", "Guías entregadas", "Pedidos entregados", "Piezas entregadas"]}>
+                        {s.byCourier.map((c) => <tr key={c.courier_id}><td className="px-4 py-2">{c.courier}</td><td className="px-4 py-2">{c.guides_assigned}</td><td className="px-4 py-2">{c.guides_transported}</td><td className="px-4 py-2">{c.orders_transported}</td><td className="px-4 py-2">{c.pieces_transported}</td><td className="px-4 py-2">{c.delivered}</td><td className="px-4 py-2">{c.orders_delivered}</td><td className="px-4 py-2">{c.pieces_delivered}</td></tr>)}
                       </Table>
                     </div>
-                    <div className="p-5"><h3 className="mb-3 font-bold text-ink">Por usuario que elaboró</h3>
+                    <div className="p-5 md:col-span-2"><h3 className="mb-3 font-bold text-ink">Por usuario que elaboró</h3>
                       <Table className="[&_table]:min-w-0" head={["Usuario", "Guías", "Confirmadas", "Pedidos", "Piezas"]}>
                         {s.byCreator.map((u) => <tr key={u.user_id}><td className="px-4 py-2">{u.user_name}</td><td className="px-4 py-2">{u.guides}</td><td className="px-4 py-2">{u.confirmed}</td><td className="px-4 py-2">{u.orders}</td><td className="px-4 py-2">{u.pieces}</td></tr>)}
                       </Table>
                     </div>
-                    <div className="p-5"><h3 className="mb-3 font-bold text-ink">Por remitente</h3>
+                    <div className="p-5 md:col-span-2"><h3 className="mb-3 font-bold text-ink">Por remitente</h3>
                       <Table className="[&_table]:min-w-0" head={["Remitente", "Guías"]}>
                         {s.bySender.map((x) => <tr key={x.sender_id}><td className="px-4 py-2">{x.sender}</td><td className="px-4 py-2">{x.guides}</td></tr>)}
                       </Table>

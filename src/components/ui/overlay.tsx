@@ -8,11 +8,14 @@ import { cn } from "@/lib/utils";
 import { Button } from "./button";
 
 function useOverlayBehavior(open: boolean, onClose: () => void, panelRef: React.RefObject<HTMLDivElement | null>) {
+  // onClose suele ser una función nueva en cada render: si reiniciara el efecto, el foco saltaría al primer campo al escribir.
+  const close = useRef(onClose);
+  useEffect(() => { close.current = onClose; }, [onClose]);
   useEffect(() => {
     if (!open) return;
     const previous = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") close.current();
     };
     document.addEventListener("keydown", onKey);
     document.body.style.overflow = "hidden";
@@ -26,7 +29,7 @@ function useOverlayBehavior(open: boolean, onClose: () => void, panelRef: React.
       document.body.style.overflow = "";
       previous?.focus?.();
     };
-  }, [open, onClose, panelRef]);
+  }, [open, panelRef]);
 }
 
 interface OverlayProps {

@@ -72,6 +72,9 @@ export function MovementTimeline({ movements }: { movements: Movement[] }) {
                 {m.metadata.manifiestoNuevo ? ` · manifiesto ${String(m.metadata.manifiestoNuevo)}` : ""}
               </p>
             )}
+            {m.metadata && m.type === "TRASLADO" && (
+              <p className="mt-1 text-[13px] text-muted"><strong>Local:</strong> {String(m.metadata.localAnterior ?? "—")} → {String(m.metadata.localNuevo ?? "—")}</p>
+            )}
             {m.metadata && ["MANIFIESTO_ASIGNADO", "MANIFIESTO_RETIRADA", "NO_VIAJA", "VIAJA", "MANIFIESTO", "DESPACHO"].includes(m.type) && !!m.metadata.manifest && (
               <p className="mt-1 text-[13px] text-muted">Manifiesto {String(m.metadata.manifest)}{m.metadata.route ? ` · ruta ${String(m.metadata.route)}` : ""}</p>
             )}

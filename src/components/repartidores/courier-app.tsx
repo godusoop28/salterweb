@@ -8,6 +8,7 @@ import { ArrowLeft, ChevronRight, MapPin, MessageSquarePlus, PackageCheck, Phone
 import { InlineError, MovementTimeline, QueryState } from "@/components/app/common";
 import { GuideStatusBadge } from "@/components/app/status";
 import { GuideActionDialog, type ActionKind } from "@/components/guias/guide-actions";
+import { DeliveryPlace, placeLink } from "@/components/shared/delivery-place";
 import { PhotoPicker } from "@/components/shared/photo-picker";
 import { SignaturePad } from "@/components/shared/signature-pad";
 import { Button } from "@/components/ui/button";
@@ -70,8 +71,9 @@ export function CourierGuide({ id }: { id: number }) {
               {g.notes && <p className="mt-2 rounded-xl bg-accent-50 px-3 py-2 text-sm text-accent-700">{g.notes}</p>}
               <div className="mt-4 grid grid-cols-2 gap-2">
                 {g.recipient.phone && <a href={`tel:${g.recipient.phone}`} className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-brand-50 font-semibold text-brand-700"><Phone className="size-5" /> Llamar</a>}
-                <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(joinAddress(g.recipient.address))}`} target="_blank" rel="noopener noreferrer" className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-brand-50 font-semibold text-brand-700"><MapPin className="size-5" /> Cómo llegar</a>
+                <a href={placeLink(g) ?? "https://www.google.com/maps"} target="_blank" rel="noopener noreferrer" className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-brand-50 font-semibold text-brand-700"><MapPin className="size-5" /> Cómo llegar</a>
               </div>
+              <DeliveryPlace guide={g} />
             </Card>
             <Card className="p-4 text-sm">
               <p className="font-semibold text-ink">Mercancía</p>
