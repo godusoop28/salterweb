@@ -182,7 +182,7 @@ export interface Preparation {
   id: number; number: string; batchId: number; sender: Ref; shippingRoute?: Ref; defaultShippingRouteId?: number; routeChangeReason?: string;
   status: PreparationStatus; fileName?: string; load?: string; fileRoute?: string; declaredPackages?: number; notes?: string;
   defaultDestination?: string; serviceType?: string; keepLpn: boolean; notesFromFile: boolean;
-  ignoredRows: { row: number; text: string; reason: string }[]; manifest?: Ref; cancelReason?: string; createdBy?: Ref; createdAt: string;
+  ignoredRows: { row: number; text: string; reason: string; lpns?: string[]; reupload?: boolean }[]; manifest?: Ref; cancelReason?: string; createdBy?: Ref; createdAt: string;
   updatedBy?: Ref; updatedAt: string; confirmedBy?: Ref; confirmedAt?: string; version: number; rows: PreparationRow[];
   totals: { original: Count; excel: Count; manual: Count; total: Count; clients: number; excluded: number;
     byType: { name: string; quantity: number }[]; batchOriginalPieces: number };

@@ -160,6 +160,8 @@ function PreparationEditor({ initial, onOpen }: { initial: Preparation; onOpen: 
     void run((id, version) => api.put<Preparation>(`/preparations/${id}/order`, { version, rowIds: ids }));
   };
 
+  const looseLpns = prep.ignoredRows.flatMap((x) => (x.reupload ? x.lpns ?? [] : []));
+
   /** Resumen (PDF o Excel) de lo que está guardado, antes o después de generar las guías. */
   async function downloadSummary(format: "PDF" | "XLSX") {
     setSummaryBusy(format);
@@ -295,11 +297,17 @@ function PreparationEditor({ initial, onOpen }: { initial: Preparation; onOpen: 
         </div>
       </Card>
 
+      {editable && looseLpns.length > 0 && (
+        <div role="alert" className="flex gap-2 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+          <p><b>Vuelve a subir «{prep.fileName}» antes de generar.</b> Una lectura anterior tomó la firma del reporte como cliente. Ya se quitó, pero {looseLpns.length} bulto(s) deben regresar a su cliente: {looseLpns.join(", ")}. Lo que ya editaste se conserva.</p>
+        </div>
+      )}
       {prep.ignoredRows.length > 0 && (
         <Card className="p-5 text-sm">
           <details>
             <summary className="cursor-pointer font-semibold text-brand-700">{prep.ignoredRows.length} renglón(es) del archivo que no son guías</summary>
-            <ul className="mt-2 space-y-1 text-ink-soft">{prep.ignoredRows.map((x, i) => <li key={i}>Renglón {x.row}: «{x.text}» — {x.reason}</li>)}</ul>
+            <ul className="mt-2 space-y-1 text-ink-soft">{prep.ignoredRows.map((x, i) => <li key={i}>{x.row > 0 ? `Renglón ${x.row}: ` : ""}«{x.text}» — {x.reason}</li>)}</ul>
           </details>
         </Card>
       )}
